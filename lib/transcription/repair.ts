@@ -322,19 +322,50 @@ async function processBatch(ctx: BatchContext, ids: number[]): Promise<{ scanned
   let changed = 0
   for (const { episodeId, before, rules } of work) {
     const vtt = vttById.get(episodeId) ?? null
-    const after = applyCorrections(before, rules)
-    const vttAfter = vtt ? applyCorrectionsToVtt(vtt, rules) : vtt
+    // Apply in creation order, crediting each rule with what it changed on
+    // the text it actually ran on (a chained rule only matches an earlier
+    // rule's output; a rule an earlier one pre-empted changes nothing).
+    let after = before
+    let vttAfter = vtt
+    for (const r of rules) {
+      const t = applyCorrections(after, [r])
+      const v = vttAfter ? applyCorrectionsToVtt(vttAfter, [r]) : vttAfter
+      if (t !== after || v !== vttAfter) result.changesByRule[r.id] = (result.changesByRule[r.id] ?? 0) + 1
+      after = t
+      vttAfter = v
+    }
     if (after === before && vttAfter === vtt) continue
 
-    for (const r of rules) {
-      if (applyCorrections(before, [r]) !== before || (vtt && applyCorrectionsToVtt(vtt, [r]) !== vtt)) {
-        result.changesByRule[r.id] = (result.changesByRule[r.id] ?? 0) + 1
-      }
-    }
     changed++
     result.changedEpisodes++
     if (!ctx.apply) continue
 
+    // The transcript row is written LAST. Until it is, the episode still reads
+    // as "needs this rule", so a failure in any step below leaves it for the
+    // retry to redo whole — cues, feed timestamp and text (each idempotent).
+    // Written first, a failure after it would leave stale cues forever: the
+    // retry would see corrected text and skip the episode.
+    //
+    // Search cues derived from the captions.
+    try {
+      await replaceEpisodeCues(client, episodeId, vttAfter)
+    } catch (err) {
+      throw new BackfillQueryError(
+        `episode ${episodeId}: rebuild cues: ${err instanceof Error ? err.message : err}`,
+        null,
+        null,
+      )
+    }
+    // Captions changed: move the episode in the public feed's updated_since
+    // delta (/api/v1/episodes) so caption consumers re-pull them.
+    must(
+      await client
+        .from('episode_log')
+        .update({ updated_at: new Date().toISOString() })
+        .eq('id', episodeId)
+        .eq('station_id', stationId),
+      `episode ${episodeId}: touch updated_at`,
+    )
     must(
       await client
         .from('transcripts')
@@ -348,23 +379,6 @@ async function processBatch(ctx: BatchContext, ids: number[]): Promise<{ scanned
         .eq('episode_id', episodeId),
       `episode ${episodeId}: write transcript`,
     )
-    // Captions changed: move the episode in the public feed's updated_since
-    // delta (/api/v1/episodes) so caption consumers re-pull them.
-    must(
-      await client
-        .from('episode_log')
-        .update({ updated_at: new Date().toISOString() })
-        .eq('id', episodeId)
-        .eq('station_id', stationId),
-      `episode ${episodeId}: touch updated_at`,
-    )
-    // Search cues derived from the captions. Best-effort: the transcript itself
-    // is already fixed, and a rebuild can be re-run.
-    try {
-      await replaceEpisodeCues(client, episodeId, vttAfter)
-    } catch (err) {
-      console.warn(`[corrections] ep ${episodeId} cue rebuild failed:`, err instanceof Error ? err.message : err)
-    }
   }
   return { scanned: rows.length, changed }
 }

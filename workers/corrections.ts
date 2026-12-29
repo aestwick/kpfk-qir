@@ -12,6 +12,7 @@ import { enqueueCorrectionsBackfill } from '../lib/corrections-api'
 import { logAuditEvent, AUDIT_ACTIONS } from '../lib/audit'
 import { backfillPendingCorrections, dbProgressStore, type BackfillResult } from '../lib/transcription/repair'
 import { syncCmsHosts, mineSuggestions } from '../lib/transcription/miner'
+import { getRedis } from '../lib/redis'
 
 /** Back-off after a failed backfill call: 5 min, doubling, capped at 6 h. */
 export const BACKOFF_BASE_MS = 5 * 60_000
@@ -19,6 +20,49 @@ export const BACKOFF_CAP_MS = 6 * 60 * 60_000
 export function backoffDelayMs(failures: number): number {
   const n = Math.max(1, Math.floor(failures))
   return Math.min(BACKOFF_BASE_MS * 2 ** Math.min(n - 1, 20), BACKOFF_CAP_MS)
+}
+
+/**
+ * The back-off is per STATION, not per job: the main backfill job and its
+ * follow-up share one failure count and one "not before" time in Redis, so a
+ * rule saved during a failing pass cannot send a second job to the database
+ * during the cooldown. Cleared when a run finishes without a database error.
+ */
+export const backoffKey = (stationId: string) => `qir:corrections-backoff:${stationId}`
+const BACKOFF_TTL_S = 7 * 24 * 3600
+
+export interface StationBackoff {
+  failures: number
+  /** Epoch ms before which no backfill job may run for this station. */
+  until: number
+  lastError?: string | null
+}
+
+export async function readBackoff(stationId: string): Promise<StationBackoff | null> {
+  try {
+    const raw = await getRedis().get(backoffKey(stationId))
+    if (!raw) return null
+    const v = JSON.parse(raw) as StationBackoff
+    return Number.isFinite(v.failures) && Number.isFinite(v.until) ? v : null
+  } catch {
+    return null
+  }
+}
+
+async function recordFailure(stationId: string, message: string | null): Promise<StationBackoff> {
+  const prior = await readBackoff(stationId)
+  const failures = (prior?.failures ?? 0) + 1
+  const next: StationBackoff = { failures, until: Date.now() + backoffDelayMs(failures), lastError: message }
+  await getRedis().set(backoffKey(stationId), JSON.stringify(next), 'EX', BACKOFF_TTL_S)
+  return next
+}
+
+async function clearBackoff(stationId: string): Promise<void> {
+  try {
+    await getRedis().del(backoffKey(stationId))
+  } catch {
+    // Redis down: the worker can't take jobs anyway; the key expires on its own.
+  }
 }
 
 /** When a pass ran out of passes with rules still eligible: come back soon. */
@@ -33,7 +77,7 @@ async function stopReason(stationId: string): Promise<'paused' | 'disabled' | nu
 }
 
 /**
- * Transcript-name upkeep. Job data: `{ stationId?, task, failures? }`.
+ * Transcript-name upkeep. Job data: `{ stationId?, task }`.
  *
  *   task 'backfill' — re-apply pending correction rules (backfilled_at null) to
  *     that station's STORED transcripts (lib/transcription/repair.ts). Queued,
@@ -41,7 +85,8 @@ async function stopReason(stationId: string): Promise<'paused' | 'disabled' | nu
  *     created, edited or approved, and by the nightly task. Runs only while the
  *     station is unpaused AND corrections_backfill_enabled is on (default off);
  *     both are re-checked before every batch. On a database error the same job
- *     is rescheduled with back-off (backoffDelayMs) and resumes where it stopped.
+ *     is rescheduled with back-off (backoffDelayMs) and resumes where it stopped;
+ *     the back-off is shared by every backfill job of the station (readBackoff).
  *   task 'nightly'  — behind the same switch: sync new website hosts into the
  *     name list, mine suggested corrections (queued for human approval, never
  *     applied), then queue the coalesced backfill.
@@ -113,6 +158,13 @@ async function runNightly(stationId: string) {
 }
 
 async function runBackfill(job: Job, stationId: string, token?: string) {
+  // Another job for this station failed recently: wait out the same cooldown.
+  const backoff = await readBackoff(stationId)
+  if (backoff && backoff.until > Date.now() && token) {
+    await job.moveToDelayed(backoff.until, token)
+    throw new DelayedError()
+  }
+
   let r: BackfillResult
   try {
     const [ruleIds, throttle] = await Promise.all([
@@ -164,19 +216,21 @@ async function runBackfill(job: Job, stationId: string, token?: string) {
     })
   }
 
-  if (r.status === 'error' || r.status === 'more') {
-    const failures = r.status === 'error' ? Number(job.data?.failures ?? 0) + 1 : 0
-    const delay = r.status === 'error' ? backoffDelayMs(failures) : MORE_DELAY_MS
-    if (r.status === 'error') {
-      console.warn(
-        `[corrections] station ${stationId} backfill stopped (${r.error?.transient ? 'transient' : 'error'}, failure ${failures}): ` +
-          `${r.error?.message} — retrying in ${Math.round(delay / 60_000)} min`,
-      )
-    }
+  if (r.status === 'error') {
+    const b = await recordFailure(stationId, r.error?.message ?? null)
+    console.warn(
+      `[corrections] station ${stationId} backfill stopped (${r.error?.transient ? 'transient' : 'error'}, failure ${b.failures}): ` +
+        `${r.error?.message} — retrying in ${Math.round((b.until - Date.now()) / 60_000)} min`,
+    )
     if (token) {
       // Same job id, so new rule saves still coalesce into it while it waits.
-      await job.updateData({ ...job.data, failures, lastError: r.error?.message ?? null })
-      await job.moveToDelayed(Date.now() + delay, token)
+      await job.moveToDelayed(b.until, token)
+      throw new DelayedError()
+    }
+  } else {
+    await clearBackoff(stationId)
+    if (r.status === 'more' && token) {
+      await job.moveToDelayed(Date.now() + MORE_DELAY_MS, token)
       throw new DelayedError()
     }
   }

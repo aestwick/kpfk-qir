@@ -107,7 +107,14 @@ describe('old vs new backfill — identical output', () => {
       expect(newRes.status).toBe('done')
       expect(outcome(newDb.tables)).toEqual(outcome(oldDb.tables))
       expect(newRes.changedEpisodes).toBe(oldRes.changedEpisodes)
-      expect(newRes.changesByRule).toEqual(oldRes.changesByRule)
+      // Per-rule COUNTS differ in one known way: the old engine credited each
+      // rule against the original text, so rule 4 ("Jesse Rich"), pre-empted
+      // by rule 3 on every episode, was counted as changing 2 episodes it never
+      // changed. The new engine counts what each rule changed in sequence.
+      expect(oldRes.changesByRule[4]).toBe(2)
+      expect(newRes.changesByRule[4]).toBeUndefined()
+      const { 4: _ignored, ...oldRest } = oldRes.changesByRule
+      expect(newRes.changesByRule).toEqual(oldRest)
       expect(newRes.skippedSelfReapplying).toEqual(oldRes.skippedSelfReapplying)
       expect(newRes.stampedRules.sort()).toEqual([...oldRes.stampedRules].sort())
     })

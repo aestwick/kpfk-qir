@@ -5,6 +5,19 @@ const settings = vi.hoisted(() => ({
   enabled: false,
 }))
 
+// A tiny Redis stand-in for the shared per-station back-off.
+const redis = vi.hoisted(() => {
+  const kv = new Map<string, string>()
+  return {
+    kv,
+    client: {
+      get: async (k: string) => kv.get(k) ?? null,
+      set: async (k: string, v: string) => (kv.set(k, v), 'OK'),
+      del: async (k: string) => (kv.delete(k) ? 1 : 0),
+    },
+  }
+})
+vi.mock('../lib/redis', () => ({ getRedis: () => redis.client }))
 vi.mock('../lib/supabase', () => ({ supabaseAdmin: {} }))
 vi.mock('../lib/stations', () => ({ listStationIds: vi.fn(async () => ['s1', 's2']) }))
 vi.mock('../lib/settings', () => ({
@@ -53,6 +66,7 @@ function job(data: Record<string, unknown>) {
 }
 
 beforeEach(() => {
+  redis.kv.clear()
   settings.paused = false
   settings.enabled = false
   vi.mocked(backfillPendingCorrections).mockReset()
@@ -118,10 +132,11 @@ describe('processCorrections — back-off', () => {
       status: 'error',
       error: { message: 'canceling statement due to statement timeout', transient: true },
     })
-    const j = job({ stationId: 's1', task: 'backfill', failures: 2 })
+    redis.kv.set('qir:corrections-backoff:s1', JSON.stringify({ failures: 2, until: 0 }))
+    const j = job({ stationId: 's1', task: 'backfill' })
     const now = Date.now()
     await expect(processCorrections(j as never, 'tok')).rejects.toBeInstanceOf(DelayedError)
-    expect(j.data).toMatchObject({ failures: 3 })
+    expect(JSON.parse(redis.kv.get('qir:corrections-backoff:s1')!)).toMatchObject({ failures: 3 })
     const [until, token] = j.moveToDelayed.mock.calls[0] as unknown as [number, string]
     expect(token).toBe('tok')
     expect(until - now).toBeGreaterThanOrEqual(backoffDelayMs(3) - 50)
@@ -134,7 +149,35 @@ describe('processCorrections — back-off', () => {
     vi.mocked(getCorrectionsBackfillThrottle).mockRejectedValueOnce(new Error('fetch failed'))
     const j = job({ stationId: 's1', task: 'backfill' })
     await expect(processCorrections(j as never, 'tok')).rejects.toBeInstanceOf(DelayedError)
-    expect(j.data).toMatchObject({ failures: 1 })
+    expect(JSON.parse(redis.kv.get('qir:corrections-backoff:s1')!)).toMatchObject({ failures: 1 })
+  })
+
+  it('the follow-up job (or any job) waits out the station\'s back-off instead of touching the database', async () => {
+    settings.enabled = true
+    vi.mocked(backfillPendingCorrections).mockResolvedValue({
+      ...base,
+      status: 'error',
+      error: { message: 'canceling statement due to statement timeout', transient: true },
+    })
+    // The main job fails and backs off…
+    await expect(processCorrections(job({ stationId: 's1', task: 'backfill' }) as never, 'tok')).rejects.toBeInstanceOf(DelayedError)
+    const { until } = JSON.parse(redis.kv.get('qir:corrections-backoff:s1')!)
+    // …then the follow-up (saved mid-run) comes due before the back-off ends.
+    vi.mocked(backfillPendingCorrections).mockClear()
+    const followup = job({ stationId: 's1', task: 'backfill' })
+    await expect(processCorrections(followup as never, 'tok')).rejects.toBeInstanceOf(DelayedError)
+    expect(backfillPendingCorrections).not.toHaveBeenCalled()
+    expect((followup.moveToDelayed.mock.calls[0] as unknown as [number])[0]).toBe(until)
+    // The shared counter was not bumped by the deferred job.
+    expect(JSON.parse(redis.kv.get('qir:corrections-backoff:s1')!)).toMatchObject({ failures: 1 })
+  })
+
+  it('a run that finishes clears the station\'s back-off', async () => {
+    settings.enabled = true
+    redis.kv.set('qir:corrections-backoff:s1', JSON.stringify({ failures: 4, until: Date.now() - 1 }))
+    vi.mocked(backfillPendingCorrections).mockResolvedValue({ ...base, status: 'done' })
+    await processCorrections(job({ stationId: 's1', task: 'backfill' }) as never, 'tok')
+    expect(redis.kv.has('qir:corrections-backoff:s1')).toBe(false)
   })
 
   it('delays: 5 min, doubling, capped at 6 h', () => {

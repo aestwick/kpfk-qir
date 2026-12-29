@@ -34,6 +34,7 @@ import {
 } from '../lib/settings'
 import { backfillJobId, backfillFollowupJobId, enqueueCorrectionsBackfill } from '../lib/corrections-api'
 import { correctionsQueue } from '../lib/queue'
+import { readBackoff } from '../workers/corrections'
 
 function parseArgs(argv: string[]) {
   const get = (flag: string): string | undefined => {
@@ -84,9 +85,14 @@ async function status(stationId: string) {
     for (const id of [backfillJobId(stationId), backfillFollowupJobId(stationId)]) {
       const job = await correctionsQueue.getJob(id)
       const state = job ? await job.getState() : 'none'
-      const extra = job?.data?.failures ? ` (failures ${job.data.failures}: ${job.data.lastError})` : ''
-      console.log(`queue ${id.endsWith('followup') ? 'follow-up' : 'job      '}:            ${state}${extra}`)
+      console.log(`queue ${id.endsWith('followup') ? 'follow-up' : 'job      '}:            ${state}`)
     }
+    const b = await readBackoff(stationId)
+    console.log(
+      b
+        ? `back-off:                   ${b.failures} failure(s); next attempt ${new Date(b.until).toISOString()}; last error: ${b.lastError ?? '?'}`
+        : 'back-off:                   none',
+    )
   }
 }
 

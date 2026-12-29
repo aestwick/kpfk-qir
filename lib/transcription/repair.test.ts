@@ -313,6 +313,61 @@ describe('backfillPendingCorrections — rule allowlist', () => {
   })
 })
 
+// ─── Review follow-ups (PR #189) ─────────────────────────────────────────────
+
+describe('backfillPendingCorrections — review follow-ups', () => {
+  it('counts a chained rule against the text it actually ran on', async () => {
+    const d = db({
+      transcript_corrections: [
+        rule({ id: 1, wrong: '\\bJesse\\b', correct: 'Jessie', is_regex: true }),
+        rule({ id: 2, wrong: 'Jessie Rich', correct: 'Jessie Ritch' }),
+        // Matches the ORIGINAL text, but rule 1 runs first, so it changes nothing.
+        rule({ id: 3, wrong: 'Jesse Rich', correct: 'Jesse Ritch' }),
+      ],
+      ...episodes([1], () => 'Jesse Rich.'),
+    })
+    const res = await backfillPendingCorrections(d.client, STATION, { apply: false })
+    expect(res.changesByRule).toEqual({ 1: 1, 2: 1 })
+  })
+
+  it('a write that fails after the transcript would be fixed still rebuilds cues and the feed timestamp on retry', async () => {
+    const d = db({
+      transcript_corrections: [rule({ id: 1, wrong: 'Jesserich', correct: 'Jeserich' })],
+      ...episodes([1], () => 'Mitch Jesserich.'),
+    })
+    d.tables.transcript_cues.push({ episode_id: 1, cue_idx: 1, start_ms: 1000, end_ms: 1900, text: 'Mitch Jesserich.' })
+    const store = memoryProgressStore()
+    let failed = false
+    d.failOn = (q) => {
+      if (!failed && q.table === 'episode_log' && q.op === 'update') {
+        failed = true
+        return TIMEOUT
+      }
+      return null
+    }
+    const first = await backfillPendingCorrections(d.client, STATION, { apply: true, progress: store })
+    expect(first.status).toBe('error')
+    const second = await backfillPendingCorrections(d.client, STATION, { apply: true, progress: store })
+    expect(second.status).toBe('done')
+    expect(transcriptOf(d, 1).transcript).toBe('Mitch Jeserich.')
+    expect(d.tables.transcript_cues.map((c) => c.text)).toEqual(['Mitch Jeserich.'])
+    expect(d.tables.episode_log[0].updated_at).not.toBeNull()
+    expect(ruleRow(d, 1).backfilled_at).not.toBeNull()
+  })
+
+  it('a failed cue rebuild stops the pass (it is retried) instead of being skipped', async () => {
+    const d = db({
+      transcript_corrections: [rule({ id: 1, wrong: 'Jesserich', correct: 'Jeserich' })],
+      ...episodes([1], () => 'Mitch Jesserich.'),
+    })
+    d.failOn = (q) => (q.table === 'transcript_cues' && q.op === 'delete' ? TIMEOUT : null)
+    const res = await backfillPendingCorrections(d.client, STATION, { apply: true })
+    expect(res.status).toBe('error')
+    expect(transcriptOf(d, 1).transcript).toBe('Mitch Jesserich.') // not written yet: the retry redoes everything
+    expect(ruleRow(d, 1).backfilled_at).toBeNull()
+  })
+})
+
 describe('fixture helpers', () => {
   it('vttOf builds numbered cues', () => {
     expect(vttOf(['a', 'b'])).toBe('WEBVTT\n\n1\n00:00:00.000 --> 00:00:00.900\na\n\n2\n00:00:01.000 --> 00:00:01.900\nb\n')
