@@ -71,8 +71,10 @@ workers/
                       poller that collects results via the shared
                       storeTranscriptionResult() and returns failures to sync
   corrections.ts    — Transcript names: re-apply pending correction rules to
-                      STORED transcripts (startup + on rule change); nightly
-                      CMS-host sync + suggested-corrections miner
+                      STORED transcripts (coalesced job per station on rule
+                      change + nightly; never at startup); nightly CMS-host
+                      sync + suggested-corrections miner. All of it only while
+                      unpaused AND corrections_backfill_enabled (default off)
 ```
 
 ### Library / Shared
@@ -87,7 +89,8 @@ lib/
                       (URL-based, diarizing). vtt.ts: speaker-aware VTT builder.
                       Names: corrections.ts (one rule engine: scope, VTT-safe
                       apply, SQL prefilter), repair.ts (rules → stored
-                      transcripts), vocabulary.ts (Whisper name hint + echo
+                      transcripts: throttled, resumable keyset passes),
+                      vocabulary.ts (Whisper name hint + echo
                       guard), names.ts, store.ts (DB loaders), miner.ts +
                       suggestions.ts (nightly miner), cues.ts (cue rebuild),
                       chunking.ts (ffmpeg chunk args), benchmark.ts (scoring)
@@ -269,6 +272,10 @@ supabase/migrations/
                                   admin only; usage_log service-role only
   055_transcription_batches.sql — transcription_batches (Groq batch jobs) +
                                   episode_log.batch_attempted_at
+  056_corrections_backfill_safety.sql — corrections_backfill_progress (one
+                                  row per station mid-pass; service-role only,
+                                  not audited) + backfill switch/throttle/
+                                  allowlist keys super-admin only in RLS
 ```
 
 **Migrations are tracked** — QIR has its own tracker, **`public.schema_migrations`**
@@ -336,9 +343,19 @@ Failures at any stage set `status = 'failed'` with `error_message` and increment
 
 **Auth is active** — `dashboard/layout.tsx` requires a Supabase session and redirects to `/login` otherwise. (An older note about an "auth bypass" is obsolete.)
 
-**Transcript corrections** are applied as post-processing after the provider returns text. They support plain text and regex patterns, and a scope: station-wide, one **show** (`show_key`, every feed of its `show_group`) or one episode. Managed from Settings → Corrections. **Rules also fix stored transcripts**: a rule with `backfilled_at` null (new, edited, re-enabled, or approved) is re-applied by the corrections worker to every stored transcript in its scope — transcript text, VTT cue text (never timings or `<v>` tags), `transcript_cues`, and re-embedded `transcript_chunks` — then stamped (`lib/transcription/repair.ts`). Text only, no audio. A rule whose replacement re-matches itself ("Cary" → "Cary Harrison") is skipped for stored text. All rule logic lives in `lib/transcription/corrections.ts` (JS regex — never translated to SQL except as a superset prefilter, because Postgres reads `\b` as backspace).
+**Transcript corrections** are applied as post-processing after the provider returns text. They support plain text and regex patterns, and a scope: station-wide, one **show** (`show_key`, every feed of its `show_group`) or one episode. Managed from Settings → Corrections. All rule logic lives in `lib/transcription/corrections.ts` (JS regex — never translated to SQL except as a superset prefilter, because Postgres reads `\b` as backspace).
 
-**Names: vocabulary hint + suggested corrections** (design + measurements: `docs/names-vocabulary-scan.md`). `transcript_vocabulary` holds each show's correctly spelled hosts/regulars (`show_key` null = station-wide terms). It is seeded from Confessor's DJ list (migration 048), and the corrections worker copies new website (CMS) hosts in nightly; a name switched **off** is never re-added. Two consumers: (1) the **Whisper hint** — when `vocabulary_hint_enabled` (per station, default **off**), Groq gets a short comma list (station terms, show names, that episode's Confessor names; ≤600 UTF-8 bytes) as `prompt`; **never for Music** (every prompt made music transcripts worse, and Groq's no_speech_prob can't detect music), a rejected prompt retries the chunk without it, and segments that echo the list back are dropped. (2) the **nightly miner** — `mine_name_variants()` (SQL, pg_trgm) finds capitalized pairs near a show's known names in its last 60 days of transcripts; `lib/transcription/suggestions.ts` filters noise; results wait in `transcript_correction_suggestions` until a person approves (creates a show-scoped rule → repair) or rejects (sticks). Measure changes with `npm run benchmark-names` (fixed episode set incl. music, ~$0.30/run on turbo).
+**Rules also fix stored transcripts — behind a switch, throttled, resumable** (`lib/transcription/repair.ts`, `workers/corrections.ts`, migration 056; rebuilt after the **2026-12-17 outage**, when 49 rules saved in three minutes queued 49 backfills that each regex-scanned every KPFK transcript once per pending rule in the database, timed out, stamped nothing, and were repeated by the next job and every worker restart until Supabase stopped answering). A rule with `backfilled_at` null (new, edited, re-enabled, or approved) is pending. What happens now:
+- **Nothing runs unless** the station is unpaused **and** `corrections_backfill_enabled` is true (per station, **default off**, read fresh before every batch, fails closed). Lifting the pause alone releases nothing. Nothing is queued at worker startup. The nightly task (CMS host sync + miner) sits behind the same switch and then *queues* the backfill rather than running it.
+- **Coalesced:** every rule save calls `enqueueCorrectionsBackfill` (`lib/corrections-api.ts`) — one BullMQ job per station (`corrections-backfill-<station>`, 2-min delay, `removeOnComplete/removeOnFail` — BullMQ silently ignores an add whose id exists in *any* kept state, completed and failed included; ids can't contain `:`). A save while that job is running adds one `…-followup` job.
+- **Read once:** a *pass* takes a snapshot of the eligible pending rules, lists the episode ids in the union of their scopes (ids only), and walks them in keyset batches (`corrections_backfill_batch_size`, default 10; `corrections_backfill_batch_delay_ms`, default 2000 between batches): fetch the batch's transcript text, test every in-scope rule in memory in creation order, fetch VTT only for episodes a rule can change, write. No database regex at all, no fallback scan.
+- **Resumable:** the cursor is saved after each batch in `corrections_backfill_progress`; a crash, timeout, pause or switch-off resumes after the last finished batch. A rule is stamped only after a whole pass, and only if its row still matches the snapshot (edited mid-pass → dropped from the pass, stays pending, gets a full pass of its own). A rule saved mid-pass gets the next pass (same job, up to 5 passes; a rule version never gets two passes in one job).
+- **Back-off:** any database error (timeout, 5xx, connection) stops the pass where it is; the worker reschedules the *same* job (`moveToDelayed`) at 5 min, doubling, capped at 6 h.
+- **Staged rollout:** `corrections_backfill_rule_ids` (JSON array; unset/null/[] = all pending) limits which rules the worker processes. Switch, allowlist and throttle are super-admin only (API `SUPER_ADMIN_STATION_KEYS` + RLS, migration 056).
+- Each changed episode gets: transcript text, VTT cue text (never timings or `<v>` tags), `transcript_cues` rebuild, cleared English translation, `episode_log.updated_at` bump; caches bumped once per call. **`transcript_chunks` are no longer re-embedded** (nothing else writes them; they only feed the snippet of a meaning-only search hit; HNSW inserts ~1s/row). A rule whose replacement re-matches itself ("Cary" → "Cary Harrison") is skipped for stored text. One deliberate change from the first version: a rule that only matches the output of an earlier rule is now applied (as at transcription time); the old engine missed it and stamped it anyway.
+- Operator CLI: `npm run repair-corrections -- --station kpfk [--rules 1,2]` (dry run, writes nothing, same throttle), `--status` (switch, pause, allowlist, progress, queue state), `--kick` (queue the job). Rollout runbook: the PR that introduced this (2026-12).
+
+**Names: vocabulary hint + suggested corrections** (design + measurements: `docs/names-vocabulary-scan.md`). `transcript_vocabulary` holds each show's correctly spelled hosts/regulars (`show_key` null = station-wide terms). It is seeded from Confessor's DJ list (migration 048), and the corrections worker copies new website (CMS) hosts in nightly (behind `corrections_backfill_enabled`); a name switched **off** is never re-added. Two consumers: (1) the **Whisper hint** — when `vocabulary_hint_enabled` (per station, default **off**), Groq gets a short comma list (station terms, show names, that episode's Confessor names; ≤600 UTF-8 bytes) as `prompt`; **never for Music** (every prompt made music transcripts worse, and Groq's no_speech_prob can't detect music), a rejected prompt retries the chunk without it, and segments that echo the list back are dropped. (2) the **nightly miner** — `mine_name_variants()` (SQL, pg_trgm) finds capitalized pairs near a show's known names in its last 60 days of transcripts; `lib/transcription/suggestions.ts` filters noise; results wait in `transcript_correction_suggestions` until a person approves (creates a show-scoped rule → repair) or rejects (sticks). Measure changes with `npm run benchmark-names` (fixed episode set incl. music, ~$0.30/run on turbo).
 
 **Cost tracking** is automatic. Every Groq and OpenAI API call is logged to `usage_log` with estimated cost.
 
