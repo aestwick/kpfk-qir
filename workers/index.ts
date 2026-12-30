@@ -260,7 +260,9 @@ discoverSyncWorker.on('failed', (job, err) => {
 // -- Corrections Worker --
 // Re-applies correction rules to stored transcripts (text only — no audio) and,
 // nightly, syncs website hosts into the name list and mines suggested
-// corrections for human approval. Per-station pause is enforced in the processor.
+// corrections for human approval. All of it runs only while the station is
+// unpaused AND corrections_backfill_enabled is on (enforced in the processor,
+// re-checked between backfill batches).
 const correctionsQueue = new Queue('corrections', {
   connection,
   defaultJobOptions: { attempts: 1, removeOnComplete: 100, removeOnFail: 100 },
@@ -270,10 +272,14 @@ const correctionsWorker = new Worker('corrections', processCorrections, {
   concurrency: 1,
 })
 correctionsWorker.on('completed', (job) => {
-  const r = (job.returnvalue ?? {}) as { dispatched?: number; task?: string; changedEpisodes?: number; rulesBackfilled?: number; skipped?: string }
+  const r = (job.returnvalue ?? {}) as {
+    dispatched?: number; task?: string; skipped?: string; status?: string; stopReason?: string
+    changedEpisodes?: number; episodesRead?: number; rulesBackfilled?: number; backfill?: string
+  }
   if (r.dispatched != null) console.log(`[corrections] dispatched ${r.task} to ${r.dispatched} station(s)`)
   else if (r.skipped) console.log(`[corrections] ${r.task} skipped (${r.skipped})`)
-  else console.log(`[corrections] ${r.task} — ${r.changedEpisodes ?? 0} transcripts fixed, ${r.rulesBackfilled ?? 0} rules backfilled`)
+  else if (r.task === 'nightly') console.log(`[corrections] nightly done — backfill ${r.backfill}`)
+  else console.log(`[corrections] backfill ${r.status}${r.stopReason ? ` (${r.stopReason})` : ''} — ${r.episodesRead ?? 0} transcripts read, ${r.changedEpisodes ?? 0} fixed, ${r.rulesBackfilled ?? 0} rules backfilled`)
 })
 correctionsWorker.on('failed', (job, err) => {
   console.error(`[corrections] failed:`, err.message)
@@ -490,9 +496,7 @@ async function shutdown() {
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 
-// Name upkeep on startup: sync website hosts into the name list, mine
-// suggestions, and re-apply any rules not yet applied to stored transcripts —
-// on the first start after migration 047 that is the existing rules' backfill.
-correctionsQueue.add('corrections-startup', { task: 'nightly' }).then(() => {
-  console.log('[workers] startup corrections backfill queued')
-}).catch(console.error)
+// No corrections work is queued at startup. Until 2026-12 every restart or
+// deploy queued the whole nightly task (miner + backfill) for every station,
+// which re-ran an unfinished backfill from the top each time. The backfill now
+// runs only when a rule changes or nightly, behind corrections_backfill_enabled.

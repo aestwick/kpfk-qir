@@ -300,7 +300,88 @@ export const SUPER_ADMIN_STATION_KEYS: ReadonlySet<string> = new Set([
   'pipeline_paused',
   'spend_limit_monthly',
   'spend_limit_quarterly',
+  // Stored-transcript correction backfill (lib/transcription/repair.ts). The
+  // backfill reads every transcript a rule can reach, so starting it and pacing
+  // it is a load decision for the shared database, not a station preference.
+  'corrections_backfill_enabled',
+  'corrections_backfill_rule_ids',
+  'corrections_backfill_batch_size',
+  'corrections_backfill_batch_delay_ms',
 ])
+
+// ─── Stored-transcript correction backfill ──────────────────────────────────
+//
+// Three controls, all super-admin (above) and mirrored in RLS (migration 056):
+//   corrections_backfill_enabled      — the switch. Default OFF. Checked as well
+//                                       as the pipeline pause, so lifting the
+//                                       pause alone never starts a backfill.
+//   corrections_backfill_rule_ids     — optional allowlist [id, …] for a staged
+//                                       rollout; unset, null or [] = every
+//                                       pending rule.
+//   corrections_backfill_batch_size / _batch_delay_ms — the throttle.
+// Station override → global qir_settings → default, like every other setting.
+
+/** Read a station setting fresh (no cache): station override, then global. Throws
+ *  on a read error so the caller can decide what a failed read means. */
+async function readSettingFresh(key: string, stationId: string): Promise<unknown> {
+  const { data: override, error } = await supabaseAdmin
+    .from('station_settings')
+    .select('value')
+    .eq('station_id', stationId)
+    .eq('key', key)
+    .maybeSingle()
+  if (error) throw new Error(`${key}: ${error.message}`)
+  if (override) return parseJsonValue(override.value)
+  const { data, error: gErr } = await supabaseAdmin.from('qir_settings').select('value').eq('key', key).maybeSingle()
+  if (gErr) throw new Error(`${key}: ${gErr.message}`)
+  return data ? parseJsonValue(data.value) : null
+}
+
+/** The backfill switch. Read fresh every time (a control signal, like the pause)
+ *  and fail CLOSED: if the read errors, the backfill counts as switched off. */
+export async function isCorrectionsBackfillEnabled(stationId: string): Promise<boolean> {
+  try {
+    return (await readSettingFresh('corrections_backfill_enabled', stationId)) === true
+  } catch (err) {
+    console.warn(`[settings] could not read corrections_backfill_enabled — treating as off:`, err instanceof Error ? err.message : err)
+    return false
+  }
+}
+
+/** Rule ids the backfill may process, or null for every pending rule. Read fresh
+ *  (it gates which stored transcripts get rewritten). A read error throws. */
+export async function getCorrectionsBackfillRuleIds(stationId: string): Promise<number[] | null> {
+  return parseRuleIdAllowlist(await readSettingFresh('corrections_backfill_rule_ids', stationId))
+}
+
+/** unset / null / [] → null (all pending rules); otherwise the integer ids. */
+export function parseRuleIdAllowlist(raw: unknown): number[] | null {
+  if (!Array.isArray(raw)) return null
+  const ids = raw.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)
+  return ids.length ? ids : null
+}
+
+export const CORRECTIONS_BACKFILL_DEFAULT_BATCH_SIZE = 10
+export const CORRECTIONS_BACKFILL_DEFAULT_DELAY_MS = 2000
+
+/** Batch size (episodes read per batch, 1–100) and the pause between batches
+ *  (0–60s). Cached like ordinary settings: a change applies within a minute. */
+export async function getCorrectionsBackfillThrottle(stationId: string): Promise<{ batchSize: number; delayMs: number }> {
+  const [size, delay] = await Promise.all([
+    getSetting<number>('corrections_backfill_batch_size', stationId),
+    getSetting<number>('corrections_backfill_batch_delay_ms', stationId),
+  ])
+  return clampBackfillThrottle(size, delay)
+}
+
+export function clampBackfillThrottle(size: unknown, delay: unknown): { batchSize: number; delayMs: number } {
+  const n = size == null ? NaN : Number(size)
+  const d = delay == null ? NaN : Number(delay)
+  return {
+    batchSize: Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 100) : CORRECTIONS_BACKFILL_DEFAULT_BATCH_SIZE,
+    delayMs: Number.isFinite(d) && d >= 0 ? Math.min(Math.floor(d), 60_000) : CORRECTIONS_BACKFILL_DEFAULT_DELAY_MS,
+  }
+}
 
 // ─── Spend limits (super-admin-managed; auto-pause enforcement) ─────────────
 // Budgets live in the same key-value layers as everything else. Two independent

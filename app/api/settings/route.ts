@@ -126,12 +126,13 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ ok: true, scope: 'global' })
     }
 
-    // Spend caps are budget controls a super-admin sets in Master Control; a
+    // Spend caps are budget controls a super-admin sets in Master Control; the
+    // corrections backfill switch/throttle/allowlist decide database load. A
     // station editor must not lift them. The pause flag isn't a generic setting
     // either: a station editor pauses/resumes their own station from the Jobs
-    // page (api/jobs → lib/pipeline-control). RLS enforces the same — migration 054.
+    // page (api/jobs → lib/pipeline-control). RLS enforces the same — migrations 054/056.
     if (SUPER_ADMIN_STATION_KEYS.has(key) && !result.context.isSuperAdmin) {
-      return stationErrorResponse({ status: 403, error: 'Pause and spend limits can only be changed by a super-admin' })
+      return stationErrorResponse({ status: 403, error: 'Pause, spend limits and the corrections backfill controls can only be changed by a super-admin' })
     }
 
     // Settings edits are saved as per-station overrides in station_settings;
