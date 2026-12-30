@@ -397,6 +397,9 @@ export default function EpisodesPage() {
           title="Filter by FCC issue category"
         >
           <option value="">All Issues</option>
+          {categoryFilter && !issueCategories.includes(categoryFilter) && (
+            <option value={categoryFilter}>{categoryFilter}</option>
+          )}
           {issueCategories.map((cat) => (
             <option key={cat} value={cat}>{cat}</option>
           ))}
