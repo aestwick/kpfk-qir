@@ -10,6 +10,7 @@ import {
   formatFullReport,
   formatCuratedReport,
   getQuarterDateRange,
+  isReportableCategory,
   QIR_CANDIDATE_STATUSES,
   quarterEpisodeOrFilter,
   spreadCandidates,
@@ -69,7 +70,7 @@ export async function processGenerateQir(job: Job) {
   // single select silently returned only the first ~7 weeks (KPFK Q3 2026's
   // draft never saw September).
   const PAGE = 1000
-  const episodes: EpisodeLog[] = []
+  const completed: EpisodeLog[] = []
   for (let from = 0; ; from += PAGE) {
     const { data: page, error } = await supabaseAdmin
       .from('episode_log')
@@ -81,14 +82,24 @@ export async function processGenerateQir(job: Job) {
       .order('id', { ascending: true })
       .range(from, from + PAGE - 1)
     if (error) throw new Error(`Failed to fetch episodes: ${error.message}`)
-    episodes.push(...((page ?? []) as EpisodeLog[]))
+    completed.push(...((page ?? []) as EpisodeLog[]))
     if (!page || page.length < PAGE) break
   }
-  console.log(`[generate-qir] ${episodes.length} completed episodes in Q${quarter} ${year}`)
+  console.log(`[generate-qir] ${completed.length} completed episodes in Q${quarter} ${year}`)
 
-  if (!episodes.length) {
+  if (!completed.length) {
     console.log('[generate-qir] no completed episodes for this quarter')
     return { drafted: false, reason: 'no episodes' }
+  }
+
+  // SKIP = "no community issue". Drop these before grouping: selection runs one
+  // call per category, so SKIP would otherwise be curated as a category itself.
+  const episodes = completed.filter((e) => isReportableCategory(e.issue_category))
+  if (episodes.length < completed.length) {
+    console.log(`[generate-qir] left out ${completed.length - episodes.length} episode(s) labelled SKIP`)
+  }
+  if (!episodes.length) {
+    return { drafted: false, reason: 'all episodes skipped' }
   }
 
   // Compliance blocking gate (centralized, FCC safety). When on, hold back any

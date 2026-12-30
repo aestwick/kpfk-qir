@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest'
-import { parseEntryDate, summarizeDateSpread, spreadCandidates, getQuarterDateRange, parseQuarterSegment, parseYearSegment } from './qir-format'
+import { isReportableCategory, parseEntryDate, summarizeDateSpread, spreadCandidates, getQuarterDateRange, parseQuarterSegment, parseYearSegment } from './qir-format'
+
+describe('isReportableCategory', () => {
+  it('rules out only the SKIP label', () => {
+    expect(isReportableCategory('SKIP')).toBe(false)
+    expect(isReportableCategory(' skip ')).toBe(false)
+    expect(isReportableCategory('Arts & Culture')).toBe(true)
+    expect(isReportableCategory(null)).toBe(true)
+  })
+})
 
 describe('parseEntryDate', () => {
   it('parses ISO and the long display form to the same UTC day', () => {

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getStationContext, stationErrorResponse } from '@/lib/auth'
-import { getQuarterDateRange } from '@/lib/qir-format'
+import { fetchAllRows } from '@/lib/fetch-all'
+import { getQuarterDateRange, isReportableCategory, QIR_CANDIDATE_STATUSES, quarterEpisodeOrFilter } from '@/lib/qir-format'
 import { resolveGroupDisplayName, resolveShowGroup } from '@/lib/shows'
 
 export const dynamic = 'force-dynamic'
@@ -8,7 +9,8 @@ export const dynamic = 'force-dynamic'
 /**
  * GET /api/qir/shows?year=2026&quarter=1
  * Returns shows that have summarized episodes in the given quarter,
- * with episode counts per show.
+ * with episode counts per show. Counts cover what can enter the report, so
+ * episodes labelled SKIP are left out and reported separately as `skipped`.
  */
 export async function GET(request: NextRequest) {
   try {
@@ -26,17 +28,21 @@ export async function GET(request: NextRequest) {
 
     const { start, end } = getQuarterDateRange(year, quarter)
 
-    // Get all completed episodes in this quarter
-    const { data: episodes, error } = await supabase
-      .from('episode_log')
-      .select('show_key, show_name, issue_category')
-      .eq('station_id', stationId)
-      .in('status', ['summarized', 'compliance_checked'])
-      .or(`and(air_date.gte.${start},air_date.lte.${end}),and(air_date.is.null,created_at.gte.${start}T00:00:00Z,created_at.lte.${end}T23:59:59Z)`)
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 })
-    }
+    // Paged: a full quarter runs ~2000 episodes and PostgREST caps a response at
+    // 1000, which undercounted shows here and, when some shows were deselected,
+    // dropped any show or feed missing from the first 1000 out of the report.
+    const completed = await fetchAllRows<{ show_key: string | null; show_name: string | null; issue_category: string | null }>(
+      'quarter episodes',
+      (from, to) => supabase
+        .from('episode_log')
+        .select('show_key, show_name, issue_category')
+        .eq('station_id', stationId)
+        .in('status', [...QIR_CANDIDATE_STATUSES])
+        .or(quarterEpisodeOrFilter(start, end))
+        .order('id', { ascending: true })
+        .range(from, to)
+    )
+    const episodes = completed.filter((e) => isReportableCategory(e.issue_category))
 
     // Look up this station's shows so we can resolve each episode's feed to its
     // logical-show identity (show_group) and display name. Grouping is by the
@@ -65,7 +71,7 @@ export async function GET(request: NextRequest) {
       string,
       { group: string; show_keys: string[]; episode_count: number; categories: Record<string, number> }
     >()
-    for (const ep of episodes ?? []) {
+    for (const ep of episodes) {
       if (!ep.show_key) continue
       const row = keyMap.get(ep.show_key)
       const group = resolveShowGroup({ key: ep.show_key, show_group: row?.show_group ?? null })
@@ -97,7 +103,7 @@ export async function GET(request: NextRequest) {
       })
       .sort((a, b) => a.show_name.localeCompare(b.show_name))
 
-    return NextResponse.json({ shows })
+    return NextResponse.json({ shows, skipped: completed.length - episodes.length })
   } catch (err) {
     console.error('GET /api/qir/shows failed:', err)
     return NextResponse.json({ error: 'Failed to fetch shows' }, { status: 500 })

@@ -44,6 +44,19 @@ export function formatQirEntry(entry: QirEntry): string {
 /** Episode statuses eligible for a QIR draft (fully summarized). */
 export const QIR_CANDIDATE_STATUSES = ['summarized', 'compliance_checked'] as const
 
+/** The summarizer's "no community issue here" label (music, pledge-only, drama). */
+export const SKIP_CATEGORY = 'SKIP'
+
+/**
+ * False for episodes labelled SKIP: they stay in the archive but never enter a
+ * QIR draft. The label is per EPISODE, so a music show that covers an issue is
+ * still eligible, and changing an episode's category puts it back in the pool.
+ * Uncategorized (null) episodes stay eligible — nobody has ruled them out.
+ */
+export function isReportableCategory(category: string | null | undefined): boolean {
+  return (category ?? '').trim().toUpperCase() !== SKIP_CATEGORY
+}
+
 /**
  * PostgREST `.or()` filter for a quarter's QIR candidates: aired in [start,end],
  * or (no air_date) created in that window. Shared by the generate worker and

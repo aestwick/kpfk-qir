@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { parseQuarterParam, episodeHref } from '@/lib/nav'
 import { complianceValidation, type BlockingStatus } from '@/lib/compliance-blocking'
@@ -317,6 +318,7 @@ export default function GenerateQirPage() {
 
   // Show selection state
   const [availableShows, setAvailableShows] = useState<AvailableShow[]>([])
+  const [skippedCount, setSkippedCount] = useState(0)
   const [selectedShows, setSelectedShows] = useState<Set<string>>(new Set())
   const [showsLoading, setShowsLoading] = useState(false)
   const [showPanelOpen, setShowPanelOpen] = useState(false)
@@ -337,6 +339,7 @@ export default function GenerateQirPage() {
         const data = await res.json()
         const shows: AvailableShow[] = data.shows ?? []
         setAvailableShows(shows)
+        setSkippedCount(data.skipped ?? 0)
         // Select all by default. Selection is keyed by logical-show group;
         // the underlying feed keys are expanded at generation time.
         setSelectedShows(new Set(shows.map(s => s.group)))
@@ -455,6 +458,8 @@ export default function GenerateQirPage() {
       if (data.drafted === false) {
         alert(data.reason === 'no episodes match filter'
           ? 'No episodes match the selected shows. Try including more shows.'
+          : data.reason === 'all episodes skipped'
+          ? 'Every completed episode this quarter is labelled SKIP, so there is nothing to report.'
           : 'No completed episodes found for this quarter.')
         return
       }
@@ -762,6 +767,18 @@ export default function GenerateQirPage() {
               {categoryAvailability.some(c => c.total === 0) && (
                 <p className="text-xs text-red-500 dark:text-red-400 mt-2">
                   Categories marked &quot;none&quot; have no summarized episodes this quarter and cannot appear in the report.
+                </p>
+              )}
+              {skippedCount > 0 && (
+                <p className="text-xs text-gray-500 dark:text-warm-400 mt-2">
+                  {skippedCount} more episode{skippedCount === 1 ? ' is' : 's are'} left out because the AI found no community issue in them (labelled SKIP).{' '}
+                  <Link
+                    href={`/dashboard/episodes?category=SKIP&quarter=${selectedQuarter.year}-Q${selectedQuarter.quarter}`}
+                    className="text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    Look them over
+                  </Link>
+                  . Give one a different category to put it back.
                 </p>
               )}
             </div>

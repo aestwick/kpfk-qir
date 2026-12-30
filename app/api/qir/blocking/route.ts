@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getStationContext, stationErrorResponse } from '@/lib/auth'
 import { isComplianceBlocking } from '@/lib/settings'
-import { getQuarterDateRange, QIR_CANDIDATE_STATUSES, quarterEpisodeOrFilter } from '@/lib/qir-format'
+import { getQuarterDateRange, isReportableCategory, QIR_CANDIDATE_STATUSES, quarterEpisodeOrFilter } from '@/lib/qir-format'
 import { fetchBlockingFlags, summarizeBlockedEpisodes } from '@/lib/compliance-blocking'
 
 export const dynamic = 'force-dynamic'
@@ -33,18 +33,19 @@ export async function GET(request: NextRequest) {
 
     const { start, end } = getQuarterDateRange(year, quarter)
     const PAGE = 1000
-    const episodes: { id: number; show_name: string | null; air_date: string | null }[] = []
+    const episodes: { id: number; show_name: string | null; air_date: string | null; issue_category: string | null }[] = []
     for (let from = 0; ; from += PAGE) {
       const { data, error } = await supabase
         .from('episode_log')
-        .select('id, show_name, air_date')
+        .select('id, show_name, air_date, issue_category')
         .eq('station_id', stationId)
         .in('status', [...QIR_CANDIDATE_STATUSES])
         .or(quarterEpisodeOrFilter(start, end))
         .order('id', { ascending: true })
         .range(from, from + PAGE - 1)
       if (error) throw error
-      episodes.push(...(data ?? []))
+      // SKIP episodes never reach the draft, so blocking isn't what holds them out.
+      episodes.push(...(data ?? []).filter((e) => isReportableCategory(e.issue_category)))
       if (!data || data.length < PAGE) break
     }
 

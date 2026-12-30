@@ -4,7 +4,7 @@ import { getIssueCategories, getSetting, isPipelinePaused, isStationPaused, isCo
 import { getProcessingWindowBounds } from '@/lib/quarters'
 import { detectTranscriptionStall } from '@/lib/pipeline-stall'
 import { BLOCKING_SEVERITY, CLEARING_REVIEW_STATUS, summarizeBlockedEpisodes, type BlockingFlagRow } from '@/lib/compliance-blocking'
-import { QIR_CANDIDATE_STATUSES, quarterEpisodeOrFilter } from '@/lib/qir-format'
+import { isReportableCategory, QIR_CANDIDATE_STATUSES, quarterEpisodeOrFilter } from '@/lib/qir-format'
 import { getStationContext, stationErrorResponse, StationContext } from '@/lib/auth'
 import { ACTIVE_REVIEW_STATUSES } from '@/lib/compliance-status'
 import { fetchAllRows } from '@/lib/fetch-all'
@@ -316,7 +316,7 @@ async function buildDashboard(
     // had 148 such flags; a busy quarter could pass the cap).
     pagedRows('blocking flags', (from, to) => supabase
       .from('compliance_flags')
-      .select('id, episode_id, severity, review_status, episode_log!inner(station_id, status)')
+      .select('id, episode_id, severity, review_status, episode_log!inner(station_id, status, issue_category)')
       .eq('severity', BLOCKING_SEVERITY)
       .neq('review_status', CLEARING_REVIEW_STATUS)
       .eq('episode_log.station_id', stationId)
@@ -328,7 +328,10 @@ async function buildDashboard(
     isComplianceBlocking(),
   ])
 
-  const blockedEpisodes = summarizeBlockedEpisodes((blockingFlagRows.data ?? []) as unknown as BlockingFlagRow[])
+  const blockedEpisodes = summarizeBlockedEpisodes(
+    ((blockingFlagRows.data ?? []) as unknown as (BlockingFlagRow & { episode_log: { issue_category: string | null } })[])
+      .filter((f) => isReportableCategory(f.episode_log.issue_category))
+  )
   const complianceBlocking = {
     enabled: complianceBlockingOn,
     heldOut: blockedEpisodes.length,
