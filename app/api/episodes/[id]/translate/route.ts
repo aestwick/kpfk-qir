@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import OpenAI from 'openai'
 import { getStationContext, stationErrorResponse, requireRole } from '@/lib/auth'
 import { bumpCacheVersion } from '@/lib/api-cache'
-import { logTranslationUsage } from '@/lib/usage'
+import { logChatUsage } from '@/lib/usage'
+import { chatText, isAiChatConfigured, UsageTally } from '@/lib/ai-chat'
+import { DEFAULT_CHAT_MODEL } from '@/lib/openai-models'
 
 export async function POST(request: NextRequest, props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
@@ -18,9 +19,8 @@ export async function POST(request: NextRequest, props: { params: Promise<{ id: 
     if (denied) return stationErrorResponse(denied)
 
     const episodeId = parseInt(params.id)
-    const openaiKey = process.env.OPENAI_API_KEY
-    if (!openaiKey) {
-      return NextResponse.json({ error: 'OPENAI_API_KEY not configured' }, { status: 500 })
+    if (!isAiChatConfigured()) {
+      return NextResponse.json({ error: 'No AI key configured' }, { status: 500 })
     }
 
     // Fetch transcript, scoped to this station via the episode_log join
@@ -49,77 +49,55 @@ export async function POST(request: NextRequest, props: { params: Promise<{ id: 
       return NextResponse.json({ error: 'No transcript text to translate' }, { status: 400 })
     }
 
-    const openai = new OpenAI({ apiKey: openaiKey })
+    // A translation runs about as long as the original, so allow a long answer.
+    const usage = new UsageTally()
+    const translate = (system: string, user: string) =>
+      chatText({ model: DEFAULT_CHAT_MODEL, system, user, effort: 'low', maxOutputTokens: 60_000, usage })
 
-    // Translate the full transcript
-    const transcriptResponse = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [
-        {
-          role: 'system',
-          content: 'You are a professional translator. Translate the following text from Spanish to English. Preserve paragraph breaks. Output ONLY the translated text, nothing else.',
-        },
-        { role: 'user', content: transcript.transcript },
-      ],
-      temperature: 0.3,
-    })
-
-    const englishTranscript = transcriptResponse.choices[0]?.message?.content
-    if (!englishTranscript) {
-      return NextResponse.json({ error: 'Translation failed — empty response' }, { status: 500 })
-    }
-
-    // Translate VTT cues if available
+    let englishTranscript: string
     let englishVtt: string | null = null
-    let vttUsage: { prompt_tokens: number; completion_tokens: number } | null = null
+    try {
+      // Translate the full transcript
+      englishTranscript = await translate(
+        'You are a professional translator. Translate the following text from Spanish to English. Preserve paragraph breaks. Output ONLY the translated text, nothing else.',
+        transcript.transcript
+      )
 
-    if (transcript.vtt) {
-      // Extract cue texts from VTT, translate in batches, and rebuild
-      const cueLines = extractVttCueTexts(transcript.vtt)
+      // Translate VTT cues if available
+      if (transcript.vtt) {
+        // Extract cue texts from VTT, translate in batches, and rebuild
+        const cueLines = extractVttCueTexts(transcript.vtt)
 
-      if (cueLines.length > 0) {
-        // Batch cue texts into chunks of ~100 to stay within context limits
-        const batchSize = 100
-        const translatedCues: string[] = []
+        if (cueLines.length > 0) {
+          // Batch cue texts into chunks of ~100 to stay within context limits
+          const batchSize = 100
+          const translatedCues: string[] = []
 
-        for (let i = 0; i < cueLines.length; i += batchSize) {
-          const batch = cueLines.slice(i, i + batchSize)
-          const numbered = batch.map((text, idx) => `[${i + idx}] ${text}`).join('\n')
+          for (let i = 0; i < cueLines.length; i += batchSize) {
+            const batch = cueLines.slice(i, i + batchSize)
+            const numbered = batch.map((text, idx) => `[${i + idx}] ${text}`).join('\n')
 
-          const vttResponse = await openai.chat.completions.create({
-            model: 'gpt-4o-mini',
-            messages: [
-              {
-                role: 'system',
-                content: 'Translate each numbered line from Spanish to English. Keep the [N] numbering prefix on each line. Output ONLY the translated numbered lines, nothing else.',
-              },
-              { role: 'user', content: numbered },
-            ],
-            temperature: 0.3,
-          })
-
-          const translated = vttResponse.choices[0]?.message?.content ?? ''
-          // Parse out the numbered translations
-          const lines = translated.split('\n').filter((l) => l.trim())
-          for (const line of lines) {
-            const match = line.match(/^\[(\d+)\]\s*(.*)/)
-            if (match) {
-              translatedCues[parseInt(match[1])] = match[2]
+            const translated = await translate(
+              'Translate each numbered line from Spanish to English. Keep the [N] numbering prefix on each line. Output ONLY the translated numbered lines, nothing else.',
+              numbered
+            )
+            // Parse out the numbered translations
+            const lines = translated.split('\n').filter((l) => l.trim())
+            for (const line of lines) {
+              const match = line.match(/^\[(\d+)\]\s*(.*)/)
+              if (match) {
+                translatedCues[parseInt(match[1])] = match[2]
+              }
             }
           }
 
-          if (vttResponse.usage) {
-            if (!vttUsage) {
-              vttUsage = { prompt_tokens: 0, completion_tokens: 0 }
-            }
-            vttUsage.prompt_tokens += vttResponse.usage.prompt_tokens
-            vttUsage.completion_tokens += vttResponse.usage.completion_tokens
-          }
+          // Rebuild VTT with translated cue texts
+          englishVtt = rebuildVttWithTranslations(transcript.vtt, translatedCues)
         }
-
-        // Rebuild VTT with translated cue texts
-        englishVtt = rebuildVttWithTranslations(transcript.vtt, translatedCues)
       }
+    } finally {
+      // Paid for even if a later part failed.
+      await logChatUsage('translate', stationId, episodeId, usage, { language: transcript.language ?? 'es' })
     }
 
     // Store translations
@@ -135,17 +113,6 @@ export async function POST(request: NextRequest, props: { params: Promise<{ id: 
     // caption bodies so the fresh translation is visible immediately.
     void bumpCacheVersion(stationId, 'transcripts')
     void bumpCacheVersion(stationId, 'episodes')
-
-    // Log usage
-    const transcriptUsage = transcriptResponse.usage
-    const totalInput = (transcriptUsage?.prompt_tokens ?? 0) + (vttUsage?.prompt_tokens ?? 0)
-    const totalOutput = (transcriptUsage?.completion_tokens ?? 0) + (vttUsage?.completion_tokens ?? 0)
-
-    if (totalInput > 0) {
-      await logTranslationUsage(stationId, episodeId, totalInput, totalOutput, 'gpt-4o-mini', {
-        language: transcript.language ?? 'es',
-      })
-    }
 
     return NextResponse.json({
       english_transcript: englishTranscript,

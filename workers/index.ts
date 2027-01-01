@@ -11,7 +11,7 @@ import { processConfessorResync } from './confessor-resync'
 import { processBatchPoll } from './transcribe-batch'
 import { isPipelinePaused } from '../lib/settings'
 import { jobPriority } from '../lib/tier'
-import { continuationData, ZERO_PROGRESS_BACKOFF_MS } from '../lib/job-chain'
+import { continuationData, outageRetryOptions, ZERO_PROGRESS_BACKOFF_MS } from '../lib/job-chain'
 
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379'
 
@@ -158,7 +158,10 @@ summarizeWorker.on('completed', async (job) => {
   console.log(`[summarize] completed — ${count} episodes summarized${remaining ? ' (more remaining)' : ''}`)
   // Carry the backfill window through summarize's own continue/backoff loop too.
   const window = job.data?.window ? { window: job.data.window } : {}
-  if (remaining) {
+  if (job.returnvalue?.outage) {
+    console.warn('[summarize] no AI service available — trying again in 10 minutes')
+    await summarizeQueue.add('summarize-outage', continuationData(job.data), { ...outageRetryOptions('summarize', job.data), priority })
+  } else if (remaining) {
     if (count === 0) {
       console.warn('[summarize] zero progress with remaining episodes — backing off 5 minutes')
       await summarizeQueue.add('summarize-backoff', continuationData(job.data), { delay: ZERO_PROGRESS_BACKOFF_MS, priority })
@@ -190,7 +193,10 @@ complianceWorker.on('completed', async (job) => {
   const count = job.returnvalue?.checked ?? 0
   const remaining = job.returnvalue?.remaining ?? false
   console.log(`[compliance] completed — ${count} episodes checked${remaining ? ' (more remaining)' : ''}`)
-  if (remaining) {
+  if (job.returnvalue?.outage) {
+    console.warn('[compliance] no AI service available — trying again in 10 minutes')
+    await complianceQueue.add('compliance-outage', continuationData(job.data), { ...outageRetryOptions('compliance', job.data), priority: await jobPriority(job.data?.stationId) })
+  } else if (remaining) {
     const priority = await jobPriority(job.data?.stationId)
     if (count === 0) {
       // A batch where every episode failed (they stay `summarized` and are

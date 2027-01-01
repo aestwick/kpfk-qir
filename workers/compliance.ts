@@ -1,8 +1,10 @@
 import { Job } from 'bullmq'
-import OpenAI from 'openai'
 import { supabaseAdmin } from '../lib/supabase'
 import { getProcessingWindowBounds } from '../lib/quarters'
-import { logComplianceUsage } from '../lib/usage'
+import { logChatUsage } from '../lib/usage'
+import { chatJson, isAiChatConfigured, UsageTally } from '../lib/ai-chat'
+import { AiAnswerError, AiOutageError } from '../lib/ai-errors'
+import { AI_FLAG_TYPES, COMPLIANCE_SCHEMA, type AiFlagType, type ComplianceAnswer } from '../lib/ai-schemas'
 import { getComplianceChecksEnabled, getComplianceModel, getCompliancePrompt, getSummarizeBatchSize, isPipelinePaused } from '../lib/settings'
 import { getStation } from '../lib/stations'
 import { logAuditEvent, AUDIT_ACTIONS } from '../lib/audit'
@@ -261,10 +263,6 @@ function runTechnicalCheck(
   return flags
 }
 
-// Flag types the AI pass may return. Profanity/indecency depend on air time
-// (FCC safe harbor), the rest don't.
-const AI_FLAG_TYPES = ['payola_plugola', 'sponsor_id', 'indecency', 'profanity'] as const
-type AiFlagType = (typeof AI_FLAG_TYPES)[number]
 const TIME_SENSITIVE_AI_TYPES = new Set<AiFlagType>(['profanity', 'indecency'])
 
 // An AI flag plus the offending term the model named (profanity only) — used
@@ -292,66 +290,28 @@ function splitIntoWindows(text: string, size: number): string[] {
   return windows
 }
 
-async function callComplianceModel(
-  openai: OpenAI,
-  episodeId: number,
-  text: string,
-  compliancePrompt: string,
-  model: string,
-): Promise<OpenAI.Chat.Completions.ChatCompletion> {
-  let lastError: Error | null = null
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      return await openai.chat.completions.create({
-        model,
-        messages: [
-          { role: 'system', content: compliancePrompt },
-          { role: 'user', content: text },
-        ],
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
-      })
-    } catch (err: unknown) {
-      lastError = err instanceof Error ? err : new Error(String(err))
-      const status = (err as { status?: number })?.status
-      if (status && [429, 500, 502, 503].includes(status)) {
-        const delay = Math.pow(2, attempt + 1) * 1000
-        console.warn(`[compliance] ep ${episodeId} OpenAI error ${status}, retrying in ${delay}ms...`)
-        await new Promise((r) => setTimeout(r, delay))
-        continue
-      }
-      throw err
-    }
-  }
-  throw lastError ?? new Error('OpenAI compliance check failed after retries')
-}
-
 async function runAiComplianceCheck(
-  openai: OpenAI,
   episodeId: number,
   transcript: string,
   compliancePrompt: string,
   vttCues: VttCue[],
   restrictedAt: RestrictedAt,
   model: string,
-): Promise<{ flags: AiFlag[]; inputTokens: number; outputTokens: number }> {
+  usage: UsageTally,
+): Promise<AiFlag[]> {
   const flags: AiFlag[] = []
-  let inputTokens = 0
-  let outputTokens = 0
 
   for (const window of splitIntoWindows(transcript, AI_WINDOW_CHARS)) {
-    const response = await callComplianceModel(openai, episodeId, window, compliancePrompt, model)
-    inputTokens += response.usage?.prompt_tokens ?? 0
-    outputTokens += response.usage?.completion_tokens ?? 0
-
-    const content = response.choices[0]?.message?.content
-    if (!content) continue
-
-    let parsed: { flags?: Array<{ type: string; excerpt?: string; term?: string; details?: string; severity?: string }> }
+    let parsed: ComplianceAnswer
     try {
-      parsed = JSON.parse(content)
-    } catch {
-      console.warn(`[compliance] ep ${episodeId} invalid JSON from OpenAI: ${content.slice(0, 200)}`)
+      parsed = await chatJson<ComplianceAnswer>(
+        { model, system: compliancePrompt, user: window, effort: 'medium', usage },
+        COMPLIANCE_SCHEMA
+      )
+    } catch (err) {
+      // One unusable answer costs that section, not the whole episode.
+      if (!(err instanceof AiAnswerError)) throw err
+      console.warn(`[compliance] ep ${episodeId} skipped a section: ${err.message}`)
       continue
     }
 
@@ -360,7 +320,7 @@ async function runAiComplianceCheck(
       // model raises is silently dropped.
       const type: AiFlagType = (AI_FLAG_TYPES as readonly string[]).includes(f.type) ? (f.type as AiFlagType) : 'payola_plugola'
       const excerpt = f.excerpt?.slice(0, 200) ?? null
-      // OpenAI doesn't return timing, so locate the quoted excerpt in the
+      // The model doesn't return timing, so locate the quoted excerpt in the
       // captions to give "Listen" a place to jump to. Null if unmatched.
       const timestamp = excerpt ? findTimestampForText(vttCues, excerpt) : null
       // Same safe-harbor rule as the word list, judged at the moment it aired:
@@ -378,7 +338,7 @@ async function runAiComplianceCheck(
     }
   }
 
-  return { flags, inputTokens, outputTokens }
+  return flags
 }
 
 export async function processCompliance(job: Job) {
@@ -456,19 +416,12 @@ export async function processCompliance(job: Job) {
 
   const wordlist = (wordlistData ?? []).map((w) => ({ word: w.word, severity: w.severity }))
 
-  // Set up OpenAI if AI checks are enabled
   const needsAi = checksEnabled.payola_plugola || checksEnabled.sponsor_id || checksEnabled.indecency || checksEnabled.profanity
-  let openai: OpenAI | null = null
-  if (needsAi) {
-    const openaiKey = process.env.OPENAI_API_KEY
-    if (!openaiKey) {
-      console.warn('[compliance] OPENAI_API_KEY not set, skipping AI checks')
-    } else {
-      openai = new OpenAI({ apiKey: openaiKey, timeout: 5 * 60 * 1000 })
-    }
-  }
+  const aiConfigured = isAiChatConfigured()
+  if (needsAi && !aiConfigured) console.warn('[compliance] no AI key set, skipping AI checks')
 
   let checked = 0
+  let outage = false
 
   for (let i = 0; i < episodes.length; i++) {
     const episode = episodes[i]
@@ -509,21 +462,23 @@ export async function processCompliance(job: Job) {
       }
 
       // 4. AI checks (payola, sponsor ID, profanity, indecency)
-      if (openai && needsAi && compliancePrompt) {
-        const aiResult = await runAiComplianceCheck(openai, episode.id, data.transcript, compliancePrompt, vttCues, restrictedAt, complianceModel)
+      if (aiConfigured && needsAi && compliancePrompt) {
+        const usage = new UsageTally()
+        let aiFlags: AiFlag[]
+        try {
+          aiFlags = await runAiComplianceCheck(episode.id, data.transcript, compliancePrompt, vttCues, restrictedAt, complianceModel, usage)
+        } finally {
+          await logChatUsage('compliance', stationId, episode.id, usage)
+        }
         // Respect each check's toggle, and skip AI profanity whose offending
         // term is itself a word-list entry (the list already flagged it). Judge
         // the TERM, not the excerpt: "shit … f***" must survive for the f***.
         // No term named → keep the flag.
         const listCovers = (term: string | null) =>
           checksEnabled.profanity && !!term && wordlist.some(({ word }) => wordPattern(word).test(term))
-        allFlags.push(...aiResult.flags
+        allFlags.push(...aiFlags
           .filter((f) => checksEnabled[f.flag_type] !== false && !(f.flag_type === 'profanity' && listCovers(f.term)))
           .map(({ term: _term, ...flag }) => flag))
-
-        if (aiResult.inputTokens > 0) {
-          await logComplianceUsage(stationId, episode.id, aiResult.inputTokens, aiResult.outputTokens, complianceModel)
-        }
       }
 
       // Reconcile against existing flags rather than wiping them: when this run
@@ -569,14 +524,18 @@ export async function processCompliance(job: Job) {
       const errMsg = err instanceof Error ? err.message : String(err)
       console.error(`[compliance] ep ${episode.id} failed:`, errMsg)
       // Don't block - leave as summarized, still usable for QIR
-      // Just log the error on the episode
+      // Just log the error on the episode. When every AI service is out the next
+      // episode would fail the same way, so stop; its message is stored as is,
+      // for the dashboard's "AI work has stopped" notice.
+      outage = err instanceof AiOutageError
       await supabaseAdmin
         .from('episode_log')
         .update({
-          error_message: `Compliance check failed: ${errMsg.slice(0, 500)}`,
+          error_message: outage ? errMsg.slice(0, 1000) : `Compliance check failed: ${errMsg.slice(0, 500)}`,
           updated_at: new Date().toISOString(),
         })
         .eq('id', episode.id)
+      if (outage) break
     }
   }
 
@@ -614,5 +573,5 @@ export async function processCompliance(job: Job) {
       metadata: { checked, remaining, showKey: showKey ?? null },
     })
   }
-  return { checked, remaining }
+  return { checked, remaining, outage }
 }

@@ -1,7 +1,8 @@
 import { Job } from 'bullmq'
-import OpenAI from 'openai'
 import { supabaseAdmin } from '../lib/supabase'
-import { logCurationUsage } from '../lib/usage'
+import { logChatUsage } from '../lib/usage'
+import { chatJson, UsageTally } from '../lib/ai-chat'
+import { CURATION_FORMAT_NOTE, CURATION_SCHEMA } from '../lib/ai-schemas'
 import { getSetting, getCurationPrompt, getCurationModel, isComplianceBlocking } from '../lib/settings'
 import { getStation } from '../lib/stations'
 import { resolveGroupDisplayName, showGroupKey } from '../lib/shows'
@@ -42,10 +43,6 @@ export async function processGenerateQir(job: Job) {
   if (includedShows?.length) console.log(`[generate-qir] filtering to ${includedShows.length} shows`)
   if (guidance) console.log(`[generate-qir] custom guidance provided`)
 
-  const openaiKey = process.env.OPENAI_API_KEY
-  if (!openaiKey) throw new Error('OPENAI_API_KEY not set')
-
-  const openai = new OpenAI({ apiKey: openaiKey })
   const { start, end } = getQuarterDateRange(year, quarter)
 
   const curationSystemPrompt = await getCurationPrompt(stationId)
@@ -191,7 +188,7 @@ export async function processGenerateQir(job: Job) {
   // Pass 1: WHICH episodes — one call per category (lib/qir-curation.ts
   // selectionUserMessage: a single all-category call skipped whole categories).
   // Snippets are for CHOOSING only; nothing written in this pass is filed.
-  const selectUsage = { input: 0, output: 0 }
+  const selectUsage = new UsageTally()
   let promptRewrites = false
   const categoryPicks = await mapLimit(Object.entries(grouped), 4, async ([category, allInCategory]) => {
     const candidates = spreadCandidates(
@@ -200,26 +197,19 @@ export async function processGenerateQir(job: Job) {
       (e) => isoDateById.get(e.episode_id) ?? e.air_date,
       candidateScore
     )
-    const res = await openai.chat.completions.create({
-      model: curationModel,
-      messages: [
-        { role: 'system', content: curationSystemPrompt },
-        { role: 'user', content: selectionUserMessage({ category, candidates, maxPerCategory, quarterMonths, guidance }) },
-      ],
-      temperature: 0.3,
-      response_format: { type: 'json_object' },
-    })
-    selectUsage.input += res.usage?.prompt_tokens ?? 0
-    selectUsage.output += res.usage?.completion_tokens ?? 0
-    const content = res.choices[0]?.message?.content
-    if (!content) throw new Error(`Empty curation response from OpenAI for "${category}"`)
-    let parsed
-    try {
-      parsed = parseCurationResponse(JSON.parse(content))
-    } catch {
-      throw new Error(`Invalid curation JSON from OpenAI for "${category}": ${content.slice(0, 200)}`)
-    }
-    if (parsed.rewrites.size > 0) promptRewrites = true
+    const parsed = parseCurationResponse(await chatJson(
+      {
+        model: curationModel,
+        system: curationSystemPrompt,
+        user: selectionUserMessage({ category, candidates, maxPerCategory, quarterMonths, guidance }) + CURATION_FORMAT_NOTE,
+        effort: 'medium',
+        usage: selectUsage,
+      },
+      CURATION_SCHEMA
+    ))
+    // The answer always has room for a description; only a prompt that asks for
+    // rewrites fills it in.
+    if (Array.from(parsed.rewrites.values()).some((r) => r.description?.trim())) promptRewrites = true
     const ids = selectedIdsFor(parsed, candidates, maxPerCategory)
     if (ids.length === 0) console.warn(`[generate-qir] "${category}": no entries selected from ${candidates.length} candidates`)
     return ids
@@ -228,7 +218,7 @@ export async function processGenerateQir(job: Job) {
 
   // Fail loudly rather than store a useless 0-entry draft (the old silent failure).
   if (curatedIds.size === 0) {
-    throw new Error('OpenAI curation selected no valid episode IDs in any category')
+    throw new Error('AI curation selected no valid episode IDs in any category')
   }
 
   // Pass 2: rewrite each selected entry ON ITS OWN from its FULL summary,
@@ -238,23 +228,16 @@ export async function processGenerateQir(job: Job) {
   const selectedEntries = allEntries.filter((e) => curatedIds.has(e.episode_id))
   const rewriteById = new Map<number, CurationRewrite>()
   let rewriteFallbacks = 0
-  const rewriteUsage = { input: 0, output: 0 }
+  const rewriteUsage = new UsageTally()
   // A selection-only prompt (bare ids, e.g. the built-in default) asks for no
   // rewrite, so there's nothing to redo — entries keep their stored summary.
   await mapLimit(promptRewrites ? selectedEntries : [], 8, async (entry) => {
     try {
-      const res = await openai.chat.completions.create({
-        model: curationModel,
-        messages: [
-          { role: 'system', content: curationSystemPrompt },
-          { role: 'user', content: rewriteUserMessage(entry) },
-        ],
-        temperature: 0.3,
-        response_format: { type: 'json_object' },
-      })
-      rewriteUsage.input += res.usage?.prompt_tokens ?? 0
-      rewriteUsage.output += res.usage?.completion_tokens ?? 0
-      const rw = rewriteFor(entry, parseCurationResponse(JSON.parse(res.choices[0]?.message?.content ?? '{}')))
+      const answer = await chatJson(
+        { model: curationModel, system: curationSystemPrompt, user: rewriteUserMessage(entry) + CURATION_FORMAT_NOTE, effort: 'low', usage: rewriteUsage },
+        CURATION_SCHEMA
+      )
+      const rw = rewriteFor(entry, parseCurationResponse(answer))
       if (rw) rewriteById.set(entry.episode_id, rw)
       else rewriteFallbacks++
     } catch (err) {
@@ -321,28 +304,24 @@ export async function processGenerateQir(job: Job) {
   if (insertErr) throw new Error(`Failed to store draft: ${insertErr.message}`)
 
   // Log usage
-  if (selectUsage.input || selectUsage.output) {
-    await logCurationUsage(stationId, selectUsage.input, selectUsage.output, curationModel, {
-      year,
-      quarter,
-      draft_id: draft?.id,
-      episodes_considered: allEntries.length,
-      episodes_curated: curatedEntries.length,
-      categories_considered: categoryPicks.length,
-      categories_with_entries: categoryPicks.filter((ids) => ids.length > 0).length,
-      pass: 'select',
-    })
-  }
-  if (rewriteUsage.input || rewriteUsage.output) {
-    await logCurationUsage(stationId, rewriteUsage.input, rewriteUsage.output, curationModel, {
-      year,
-      quarter,
-      draft_id: draft?.id,
-      pass: 'rewrite',
-      entries_rewritten: rewriteById.size,
-      rewrite_fallbacks: rewriteFallbacks,
-    })
-  }
+  await logChatUsage('curate', stationId, null, selectUsage, {
+    year,
+    quarter,
+    draft_id: draft?.id,
+    episodes_considered: allEntries.length,
+    episodes_curated: curatedEntries.length,
+    categories_considered: categoryPicks.length,
+    categories_with_entries: categoryPicks.filter((ids) => ids.length > 0).length,
+    pass: 'select',
+  })
+  await logChatUsage('curate', stationId, null, rewriteUsage, {
+    year,
+    quarter,
+    draft_id: draft?.id,
+    pass: 'rewrite',
+    entries_rewritten: rewriteById.size,
+    rewrite_fallbacks: rewriteFallbacks,
+  })
 
   console.log(
     `[generate-qir] Q${quarter} ${year} draft v${nextVersion} created — ${curatedEntries.length} curated from ${allEntries.length} total`

@@ -628,7 +628,7 @@ export default function MasterControlPage() {
                           <td className="px-2 py-3 tabular-nums">
                             <span className={s.episodes.failed > 0 ? 'text-red-600 dark:text-red-400 font-medium' : ''}>{s.episodes.failed}</span>
                           </td>
-                          <td className="px-2 py-3 tabular-nums" title={`Transcription ${fmtCost(s.cost.transcription)} · OpenAI ${fmtCost(s.cost.openai)} · month-to-date ${fmtCost(s.cost.month)}`}>
+                          <td className="px-2 py-3 tabular-nums" title={`Transcription ${fmtCost(s.cost.transcription)} · AI text ${fmtCost(s.cost.openai)} · month-to-date ${fmtCost(s.cost.month)}`}>
                             {fmtCost(s.cost.total)}
                           </td>
                           <td className="px-5 py-3"><StationControls s={s} /></td>

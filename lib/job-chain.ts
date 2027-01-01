@@ -30,3 +30,20 @@ export function continuationData(data: StageJobData | undefined | null): StageJo
 
 /** Delay before retrying a stage that made zero progress but still has work. */
 export const ZERO_PROGRESS_BACKOFF_MS = 5 * 60 * 1000
+
+/** Delay before trying again when every AI service was unavailable. */
+export const AI_OUTAGE_RETRY_MS = 10 * 60 * 1000
+
+/**
+ * Queue options for that retry. An outage can last days, and ingest plus the
+ * 4-hourly auto-retry keep starting new jobs that all end here, so the retries
+ * share one id per station, stage and window: BullMQ keeps only one waiting.
+ */
+export function outageRetryOptions(stage: string, data: StageJobData | undefined | null) {
+  const w = data?.window
+  const scope = w ? `${w.start ?? ''}_${w.end ?? ''}` : 'live'
+  return {
+    delay: AI_OUTAGE_RETRY_MS,
+    deduplication: { id: `ai-outage-${stage}-${data?.stationId ?? 'none'}-${scope}` },
+  }
+}

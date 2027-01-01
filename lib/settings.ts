@@ -648,7 +648,7 @@ export async function getCurationModel(stationId: string): Promise<string> {
 }
 
 // System prompt for the broadcast-week verification content check
-// (scripts/verify-week.ts --verify): one gpt-4o-mini pass per transcript that
+// (scripts/verify-week.ts --verify): one AI pass per transcript that
 // judges whether the content supports the claimed show. Tunable per station via
 // the 'verify_prompt' setting (e.g. to stop false rerun flags for a station
 // that legitimately replays shows).

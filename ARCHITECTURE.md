@@ -79,7 +79,7 @@ Configurable from the Settings page (polled every 30s by workers):
 | **Database** | Supabase (hosted PostgreSQL) | All persistent state, auth |
 | **Job Queue** | BullMQ + Redis | Background processing, cron scheduling |
 | **Transcription** | Groq API (whisper-large-v3) | Speech-to-text |
-| **Summarization** | OpenAI API (gpt-4o-mini) | AI summarization, categorization, curation |
+| **Summarization** | OpenAI API (gpt-6-luna), Groq gpt-oss-120b as backup | AI summarization, categorization, curation |
 | **Audio Processing** | ffmpeg | Chunk into 15-min M4A segments (mono, 16kHz, 64k AAC) |
 | **Styling** | Tailwind CSS | Utility-first, no component library |
 | **Deployment** | Docker Compose on VPS | Behind Traefik reverse proxy at qir.kpfk.org |
@@ -398,7 +398,6 @@ See `IMPROVEMENTS.md` for the full prioritized list. Key items:
 
 - **No test suite** — the project has zero tests
 - **Missing DB indexes** — query performance not optimized
-- **No OpenAI retry logic** — API failures aren't retried at the application level
 - **No BullMQ job timeouts** — hung jobs can block the pipeline
 - **N+1 queries** in some dashboard aggregations
 - Docker resource limits are set but not load-tested

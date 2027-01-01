@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getStationContext, stationErrorResponse } from '@/lib/auth'
 import { fetchAllRows } from '@/lib/fetch-all'
-import { isTranscriptionService } from '@/lib/transcription/pricing'
+import { usageBucket } from '@/lib/transcription/pricing'
 
 export const dynamic = 'force-dynamic'
 
@@ -70,8 +70,8 @@ export async function GET(request: NextRequest) {
       totalInputTokens += inTok
       totalOutputTokens += outTok
 
-      if (isTranscriptionService(row.service)) transcriptionCost += cost
-      else if (row.service === 'openai') openaiCost += cost
+      if (usageBucket(row) === 'transcription') transcriptionCost += cost
+      else if (usageBucket(row) === 'text') openaiCost += cost
       if (row.episode_id) episodes.add(row.episode_id)
 
       if (!byOperation[row.operation]) {

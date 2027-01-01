@@ -10,7 +10,7 @@
  *      partial blocks, unscheduled airings (and what they displaced), airings
  *      without transcripts, and pending episodes stranded behind the pipeline's
  *      current-quarter gate (fix: backfill-quarter --kick).
- *   2. Content (--verify, ~150-200 gpt-4o-mini calls/week, a few cents): read
+ *   2. Content (--verify, ~150-200 AI calls/week, a few cents): read
  *      each airing's transcript and check the content actually supports the
  *      claimed show — catches reruns, pledge drives, substitute programming,
  *      and dead air that the log alone can't reveal. Cost is logged to
@@ -24,18 +24,20 @@
  * The output is a review aid, not a pass/fail — preemptions and specials are
  * legitimate; a human decides what's actually wrong.
  *
- * Requirements: worker env (SUPABASE service role; OPENAI_API_KEY for --verify).
+ * Requirements: worker env (SUPABASE service role; an OpenAI or Groq key for --verify).
  * Read-only against the CMS tables; the only writes are usage_log rows.
  */
-import OpenAI from 'openai'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { supabaseAdmin } from '../lib/supabase'
-import { logVerificationUsage } from '../lib/usage'
+import { logChatUsage } from '../lib/usage'
+import { chatJson, isAiChatConfigured, UsageTally } from '../lib/ai-chat'
+import { AiAnswerError, AiOutageError } from '../lib/ai-errors'
+import { VERDICT_SCHEMA } from '../lib/ai-schemas'
+import { DEFAULT_CHAT_MODEL } from '../lib/openai-models'
 import { getCurrentQuarterBounds } from '../lib/quarters'
 import { resolveShowDisplayName, cleanFeedName } from '../lib/shows'
 import { getVerifyPrompt, isStationOverBudget, isUniversalOverBudget } from '../lib/settings'
-import { isSpendLimitError } from '../lib/retry-policy'
 import { logAuditEvent, AUDIT_ACTIONS } from '../lib/audit'
 import { fetchAllRows } from '../lib/fetch-all'
 import {
@@ -373,11 +375,11 @@ function excerptTranscript(text: string, headChars = 12000, tailChars = 4000): s
 }
 
 async function aiVerifyEpisode(
-  openai: OpenAI,
   systemPrompt: string,
   claim: { showTitle: string; host: string | null; guest: string | null; airDate: string; airStart: string | null; stationName: string },
-  transcript: string
-): Promise<{ verdict: AiVerdict; inputTokens: number; outputTokens: number }> {
+  transcript: string,
+  usage: UsageTally
+): Promise<AiVerdict> {
   const user = [
     `Station: ${claim.stationName}`,
     `Claimed show: ${claim.showTitle}`,
@@ -391,53 +393,12 @@ async function aiVerifyEpisode(
     .filter((l) => l !== null)
     .join('\n')
 
-  let response: OpenAI.Chat.Completions.ChatCompletion | null = null
-  let lastError: Error | null = null
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      response = await openai.chat.completions.create({
-        model: 'gpt-4o-mini',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: user },
-        ],
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
-      })
-      break
-    } catch (err: unknown) {
-      lastError = err instanceof Error ? err : new Error(String(err))
-      const status = (err as { status?: number })?.status
-      if (status && [429, 500, 502, 503].includes(status)) {
-        const delay = Math.pow(2, attempt + 1) * 1000
-        console.warn(`[verify-week] OpenAI error ${status}, retrying in ${delay}ms...`)
-        await new Promise((r) => setTimeout(r, delay))
-        continue
-      }
-      throw err
-    }
-  }
-  if (!response) throw lastError ?? new Error('OpenAI verification failed after retries')
-
-  const inputTokens = response.usage?.prompt_tokens ?? 0
-  const outputTokens = response.usage?.completion_tokens ?? 0
-  const fallback: AiVerdict = { consistent: true, content_type: 'unclear', confidence: 'low', evidence: 'Model returned unparseable output.' }
-  const content = response.choices[0]?.message?.content
-  if (!content) return { verdict: fallback, inputTokens, outputTokens }
   try {
-    const parsed = JSON.parse(content) as Partial<AiVerdict>
-    return {
-      verdict: {
-        consistent: parsed.consistent !== false,
-        content_type: parsed.content_type ?? 'unclear',
-        confidence: parsed.confidence ?? 'low',
-        evidence: typeof parsed.evidence === 'string' ? parsed.evidence.slice(0, 500) : '',
-      },
-      inputTokens,
-      outputTokens,
-    }
-  } catch {
-    return { verdict: fallback, inputTokens, outputTokens }
+    const parsed = await chatJson<AiVerdict>({ model: DEFAULT_CHAT_MODEL, system: systemPrompt, user, effort: 'low', usage }, VERDICT_SCHEMA)
+    return { ...parsed, evidence: parsed.evidence.slice(0, 500) }
+  } catch (err) {
+    if (!(err instanceof AiAnswerError)) throw err
+    return { consistent: true, content_type: 'unclear', confidence: 'low', evidence: 'Model returned unparseable output.' }
   }
 }
 
@@ -661,14 +622,12 @@ async function main() {
   const aiVerdicts: Record<number, AiVerdict> = {}
   let aiRan = false
   if (args.verify) {
-    const openaiKey = process.env.OPENAI_API_KEY
-    if (!openaiKey) throw new Error('--verify needs OPENAI_API_KEY in the environment')
+    if (!isAiChatConfigured()) throw new Error('--verify needs OPENAI_API_KEY or GROQ_API_KEY in the environment')
     // Same spend controls as the pipeline workers: no AI calls past the budget.
     if ((await isUniversalOverBudget()) || (await isStationOverBudget(station.id))) {
       console.warn('[verify-week] AI check SKIPPED — spend limit reached (see Settings → Budget)')
     } else {
       aiRan = true
-      const openai = new OpenAI({ apiKey: openaiKey, timeout: 5 * 60 * 1000 })
       const verifyPrompt = await getVerifyPrompt(station.id)
 
       const targets = airings.filter((a) => a.hasTranscript)
@@ -685,8 +644,8 @@ async function main() {
         if (error || !t?.transcript) return null
         const m = meta.get(a.episodeId)
         try {
-          const { verdict, inputTokens, outputTokens } = await aiVerifyEpisode(
-            openai,
+          const usage = new UsageTally()
+          const verdict = await aiVerifyEpisode(
             verifyPrompt,
             {
               showTitle: a.showName ?? a.showKey,
@@ -696,23 +655,22 @@ async function main() {
               airStart: a.airStart,
               stationName: station.name,
             },
-            t.transcript
+            t.transcript,
+            usage
           )
           aiVerdicts[a.episodeId] = verdict
-          if (inputTokens > 0) {
-            await logVerificationUsage(station.id, a.episodeId, inputTokens, outputTokens, {
-              job: 'verify-week',
-              window: { start, end },
-              content_type: verdict.content_type,
-              consistent: verdict.consistent,
-            })
-          }
+          await logChatUsage('verify', station.id, a.episodeId, usage, {
+            job: 'verify-week',
+            window: { start, end },
+            content_type: verdict.content_type,
+            consistent: verdict.consistent,
+          })
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          // A spend-limit block is org-wide, not episode-specific — stop the
-          // whole pass instead of burning 200 attempts against a closed door.
-          if (isSpendLimitError(msg)) {
-            if (!spendAborted) console.warn('[verify-week] spend limit hit mid-run — aborting remaining AI checks')
+          // No AI service left — stop the whole pass instead of burning 200
+          // attempts against a closed door.
+          if (err instanceof AiOutageError) {
+            if (!spendAborted) console.warn(`[verify-week] ${msg} — aborting remaining AI checks`)
             spendAborted = true
           } else {
             console.warn(`[verify-week] AI check failed for episode ${a.episodeId}: ${msg}`)
