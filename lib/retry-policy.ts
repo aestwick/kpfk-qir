@@ -12,6 +12,14 @@ export function isSpendLimitError(message: string | null | undefined): boolean {
   return (
     m.includes('spend_limit_reached') ||
     m.includes('spend alert threshold') ||
-    m.includes('blocked api access because')
+    m.includes('blocked api access because') ||
+    // OpenAI's own codes (developers.openai.com/api/docs/guides/error-codes) and
+    // the message an empty account gave on 2026-12-31, which carried none of the
+    // phrases above and so cost three healthy episodes a retry each time.
+    m.includes('no credits remaining') ||
+    m.includes('credit_balance_exhausted') ||
+    m.includes('insufficient_quota') ||
+    m.includes('spend_limit_exceeded') ||
+    m.includes('usage_limit_exceeded')
   )
 }

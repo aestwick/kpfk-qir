@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { authedFetch } from '@/lib/api-client'
 import { SkeletonCards, SkeletonBlock } from '@/app/components/skeleton'
-import { isTranscriptionService } from '@/lib/transcription/pricing'
+import { usageBucket } from '@/lib/transcription/pricing'
 
 interface UsageEntry {
   id: number
@@ -112,8 +112,8 @@ export default function UsagePage() {
     d.durationSeconds += Number(entry.duration_seconds) || 0
     d.inputTokens += Number(entry.input_tokens) || 0
     d.outputTokens += Number(entry.output_tokens) || 0
-    if (isTranscriptionService(entry.service)) d.transcription += cost
-    else if (entry.service === 'openai') d.openai += cost
+    if (usageBucket(entry) === 'transcription') d.transcription += cost
+    else if (usageBucket(entry) === 'text') d.openai += cost
   }
 
   const sortedDays = Object.keys(dailySpend).sort().reverse()
@@ -167,7 +167,7 @@ export default function UsagePage() {
               <p className="text-xl font-bold">{formatCost(totals?.transcription ?? 0)}</p>
             </div>
             <div className="bg-white rounded-lg shadow p-4 dark:bg-surface-raised dark:shadow-card-dark">
-              <p className="text-xs text-gray-500 dark:text-warm-400">OpenAI (summaries, compliance, translation)</p>
+              <p className="text-xs text-gray-500 dark:text-warm-400">AI text (summaries, compliance, report, translation)</p>
               <p className="text-xl font-bold">{formatCost(totals?.openai ?? 0)}</p>
             </div>
             <div className="bg-white rounded-lg shadow p-4 dark:bg-surface-raised dark:shadow-card-dark">
@@ -260,7 +260,7 @@ export default function UsagePage() {
                   <th className="text-right px-4 py-2 font-medium">Audio</th>
                   <th className="text-right px-4 py-2 font-medium">Tokens</th>
                   <th className="text-right px-4 py-2 font-medium">Transcription</th>
-                  <th className="text-right px-4 py-2 font-medium">OpenAI</th>
+                  <th className="text-right px-4 py-2 font-medium">AI text</th>
                   <th className="text-right px-4 py-2 font-medium">Total</th>
                 </tr>
               </thead>

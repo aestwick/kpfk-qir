@@ -34,3 +34,15 @@ export const TRANSCRIPTION_SERVICES = ['groq', 'deepgram', 'assemblyai'] as cons
 export function isTranscriptionService(service: string | null | undefined): boolean {
   return !!service && (TRANSCRIPTION_SERVICES as readonly string[]).includes(service)
 }
+
+/**
+ * Which cost column a usage_log row belongs in. Groq does both jobs now: it
+ * transcribes, and it is the backup for the text work (lib/ai-chat.ts), so the
+ * service alone no longer says which. 'text' is the column named `openai` in
+ * the API responses, kept under that name so nothing reading them breaks.
+ */
+export function usageBucket(row: { service?: string | null; operation?: string | null }): 'transcription' | 'text' | null {
+  if (row.operation === 'transcribe') return 'transcription'
+  if (row.service === 'openai' || row.service === 'groq') return 'text'
+  return isTranscriptionService(row.service) ? 'transcription' : null
+}

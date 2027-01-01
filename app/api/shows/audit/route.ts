@@ -6,7 +6,7 @@ import { groqCostPerSecond } from '@/lib/groq-models'
 
 export const dynamic = 'force-dynamic'
 
-// OpenAI GPT-4o-mini: ~$0.15/1M input, $0.60/1M output — rough per-episode estimate
+// Rough per-episode upper bounds (~11k tokens each, lib/openai-models.ts prices)
 const ESTIMATED_SUMMARIZE_COST = 0.003
 const ESTIMATED_COMPLIANCE_COST = 0.002
 

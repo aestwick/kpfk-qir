@@ -6,7 +6,7 @@ import { fetchAllRows } from '@/lib/fetch-all'
 import { TRANSCRIBED_STATUSES } from '@/lib/episode-feed'
 import { setGlobalPaused, setStationPaused, sweepFailedJobs } from '@/lib/pipeline-control'
 import { getSetting, invalidateSetting, invalidateBudgetCache, isStationPaused, isStationOverBudget, isPipelinePaused } from '@/lib/settings'
-import { isTranscriptionService } from '@/lib/transcription/pricing'
+import { usageBucket } from '@/lib/transcription/pricing'
 
 export const dynamic = 'force-dynamic'
 
@@ -166,7 +166,7 @@ export async function GET(request: NextRequest) {
         'quarter usage',
         (from, to) => supabaseAdmin
           .from('usage_log')
-          .select('station_id, service, estimated_cost, created_at')
+          .select('station_id, service, operation, estimated_cost, created_at')
           .gte('created_at', start)
           .order('id')
           .range(from, to)
@@ -187,8 +187,8 @@ export async function GET(request: NextRequest) {
       if (!row.station_id) continue
       const c = costByStation.get(row.station_id) ?? { transcription: 0, openai: 0, total: 0, month: 0 }
       c.total += amount
-      if (isTranscriptionService(row.service)) c.transcription += amount
-      else if (row.service === 'openai') c.openai += amount
+      if (usageBucket(row) === 'transcription') c.transcription += amount
+      else if (usageBucket(row) === 'text') c.openai += amount
       if (inMonth) c.month += amount
       costByStation.set(row.station_id, c)
     }

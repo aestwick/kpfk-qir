@@ -1,8 +1,10 @@
 import { Job } from 'bullmq'
-import OpenAI from 'openai'
 import { supabaseAdmin } from '../lib/supabase'
 import { getProcessingWindowBounds } from '../lib/quarters'
-import { logSummarizationUsage, logEmbeddingUsage } from '../lib/usage'
+import { logChatUsage, logEmbeddingUsage } from '../lib/usage'
+import { chatJson, UsageTally } from '../lib/ai-chat'
+import { AiOutageError } from '../lib/ai-errors'
+import { SUMMARY_SCHEMA, type SummaryAnswer } from '../lib/ai-schemas'
 import { getExcludedCategories, getSummarizeBatchSize, getSummarizationPrompt, getSummarizationModel, isPipelinePaused, isEmbeddingsEnabled, getEmbeddingModel } from '../lib/settings'
 import { isSpendLimitError } from '../lib/retry-policy'
 import { buildEpisodeEmbeddingRows, storeEpisodeEmbeddings, EPISODE_EMBEDDING_FIELDS, type EpisodeEmbeddingSource } from '../lib/transcript-embeddings'
@@ -10,15 +12,6 @@ import { refreshSearchVocab } from '../lib/transcript-search'
 import { logAuditEvent, AUDIT_ACTIONS } from '../lib/audit'
 import { applyAi, FieldSources } from '../lib/field-sources'
 import { buildSummarizeUserMessage, summarizeInputs } from '../lib/summarize-input'
-
-interface SummaryResponse {
-  headline: string
-  summary: string
-  host: string
-  guest: string
-  discrepancy: string
-  issue_category: string
-}
 
 /**
  * Date window for candidate selection — current quarter by default, or an explicit
@@ -44,10 +37,6 @@ export async function processSummarize(job: Job) {
   }
   console.log('[summarize] starting batch...')
 
-  const openaiKey = process.env.OPENAI_API_KEY
-  if (!openaiKey) throw new Error('OPENAI_API_KEY not set')
-
-  const openai = new OpenAI({ apiKey: openaiKey, timeout: 5 * 60 * 1000 })
   const excludedCategories = await getExcludedCategories(stationId)
   const batchSize = await getSummarizeBatchSize(stationId)
   const systemPrompt = await getSummarizationPrompt(stationId)
@@ -124,6 +113,7 @@ export async function processSummarize(job: Job) {
   )
   let summarized = 0
   const summarizedIds: number[] = []
+  let outage = false
 
   for (let i = 0; i < filteredEpisodes.length; i++) {
     const episode = filteredEpisodes[i]
@@ -150,48 +140,20 @@ export async function processSummarize(job: Job) {
       // Producer notes + issue tags from Confessor ride along (lib/summarize-input.ts).
       const userMessage = buildSummarizeUserMessage(episode.show_name, summarizeInputs(episode), transcriptText)
 
-      // Retry with exponential backoff on transient errors
-      let response: OpenAI.Chat.Completions.ChatCompletion | null = null
-      let lastError: Error | null = null
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          response = await openai.chat.completions.create({
-            model: summarizationModel,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userMessage },
-            ],
-            temperature: 0.3,
-            response_format: { type: 'json_object' },
-          })
-          break
-        } catch (err: unknown) {
-          lastError = err instanceof Error ? err : new Error(String(err))
-          const status = (err as { status?: number })?.status
-          if (status && [429, 500, 502, 503].includes(status)) {
-            const delay = Math.pow(2, attempt + 1) * 1000
-            console.warn(`[summarize] ep ${episode.id} OpenAI error ${status}, retrying in ${delay}ms...`)
-            await new Promise((r) => setTimeout(r, delay))
-            continue
-          }
-          throw err
-        }
-      }
-
-      if (!response) throw lastError ?? new Error('OpenAI failed after retries')
-
-      const content = response.choices[0]?.message?.content
-      if (!content) throw new Error('Empty response from OpenAI')
-
-      let parsed: SummaryResponse
+      const usage = new UsageTally()
+      let parsed: SummaryAnswer
       try {
-        parsed = JSON.parse(content)
-      } catch {
-        throw new Error(`Invalid JSON from OpenAI: ${content.slice(0, 200)}`)
+        parsed = await chatJson<SummaryAnswer>(
+          { model: summarizationModel, system: systemPrompt, user: userMessage, effort: 'low', usage },
+          SUMMARY_SCHEMA
+        )
+      } finally {
+        // Paid for either way, so logged even when the answer was unusable.
+        await logChatUsage('summarize', stationId, episode.id, usage)
       }
 
       if (!parsed.headline || !parsed.summary) {
-        throw new Error(`OpenAI returned incomplete summary (missing headline or summary): ${content.slice(0, 200)}`)
+        throw new Error(`The AI returned an incomplete summary (missing headline or summary): ${JSON.stringify(parsed).slice(0, 200)}`)
       }
 
       // Record the AI copy of each dual-authored field and resolve the active
@@ -221,18 +183,6 @@ export async function processSummarize(job: Job) {
         })
         .eq('id', episode.id)
 
-      // Log usage
-      const usage = response.usage
-      if (usage) {
-        await logSummarizationUsage(
-          stationId,
-          episode.id,
-          usage.prompt_tokens,
-          usage.completion_tokens,
-          summarizationModel
-        )
-      }
-      // Checked after usage is logged (the OpenAI call was paid for either way).
       // Unchecked, a failed save counted as "summarized" while the row sat in
       // `summarizing`; throwing routes it to the normal failure handling below.
       if (saveError) throw new Error(`Failed to save summary: ${saveError.message}`)
@@ -243,6 +193,22 @@ export async function processSummarize(job: Job) {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
       console.error(`[summarize] ep ${episode.id} failed:`, errMsg)
+      // OpenAI and the backup are both out: nothing is wrong with this episode or
+      // the ones behind it. Hand them all back untouched (no retry spent, and no
+      // trip through `failed`, which would re-pay for transcription) and stop.
+      // The message is what the dashboard's "AI work has stopped" notice reads.
+      if (err instanceof AiOutageError) {
+        outage = true
+        const waiting = filteredEpisodes.slice(i).map((ep) => ep.id)
+        await supabaseAdmin
+          .from('episode_log')
+          .update({ status: 'transcribed', error_message: errMsg.slice(0, 1000), updated_at: new Date().toISOString() })
+          .eq('station_id', stationId)
+          .in('id', waiting)
+          .eq('status', 'summarizing')
+        console.warn(`[summarize] stopping: ${waiting.length} episode(s) handed back until an AI service is available`)
+        break
+      }
       // A spend-limit block is org-wide, not this episode's fault — don't spend
       // a retry on it, or a billing outage will eventually mark the backlog dead.
       const spendBlocked = isSpendLimitError(errMsg)
@@ -262,8 +228,8 @@ export async function processSummarize(job: Job) {
   // are NOT counted — they intentionally stay `transcribed` and must not keep the
   // chain alive (mirrors transcribe.ts; the continue job re-queries fresh). Audit
   // `priority` episodes are already part of `claimable`, so this covers them too.
-  const remaining = claimable.length > claimIds.length
-  if (remaining) {
+  const remaining = outage || claimable.length > claimIds.length
+  if (remaining && !outage) {
     console.log(`[summarize] ${claimable.length - claimIds.length} more claimable transcribed — will continue`)
   }
 
@@ -278,7 +244,7 @@ export async function processSummarize(job: Job) {
           .select(EPISODE_EMBEDDING_FIELDS)
           .eq('station_id', stationId)
           .in('id', summarizedIds)
-        const { rows, tokens } = await buildEpisodeEmbeddingRows((eps ?? []) as unknown as EpisodeEmbeddingSource[], embeddingModel, undefined, openai)
+        const { rows, tokens } = await buildEpisodeEmbeddingRows((eps ?? []) as unknown as EpisodeEmbeddingSource[], embeddingModel, undefined)
         await storeEpisodeEmbeddings(supabaseAdmin, rows)
         if (tokens > 0) await logEmbeddingUsage(stationId, null, tokens, embeddingModel, { episodes: rows.length })
       } catch (embErr) {
@@ -301,5 +267,5 @@ export async function processSummarize(job: Job) {
       metadata: { summarized, remaining },
     })
   }
-  return { summarized, remaining }
+  return { summarized, remaining, outage }
 }

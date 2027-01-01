@@ -1,5 +1,6 @@
 import { supabaseAdmin } from './supabase'
-import { DEFAULT_CHAT_MODEL, chatModelCost } from './openai-models'
+import { chatModelCost } from './openai-models'
+import type { UsageTally } from './ai-chat'
 import { DEFAULT_GROQ_MODEL } from './groq-models'
 import { transcriptionCostPerSecond, GROQ_BATCH_DISCOUNT } from './transcription/pricing'
 
@@ -14,10 +15,6 @@ async function insertUsage(row: Record<string, unknown>, context: string) {
     console.warn(`[usage] failed to log ${context} usage:`, error.message)
   }
 }
-
-// OpenAI GPT-4o-mini pricing: $0.15/1M input, $0.60/1M output
-const OPENAI_INPUT_COST_PER_TOKEN = 0.15 / 1_000_000
-const OPENAI_OUTPUT_COST_PER_TOKEN = 0.60 / 1_000_000
 
 // OpenAI text-embedding-3-small pricing: $0.02/1M tokens
 export const OPENAI_EMBEDDING_COST_PER_TOKEN = 0.02 / 1_000_000
@@ -50,79 +47,34 @@ export async function logTranscriptionUsage(
   }, 'transcription')
 }
 
-export async function logSummarizationUsage(
+/** The text work done by chat models (lib/ai-chat.ts). */
+export const CHAT_OPERATIONS = ['summarize', 'compliance', 'curate', 'translate', 'verify'] as const
+export type ChatOperation = (typeof CHAT_OPERATIONS)[number]
+
+/** Log what a piece of chat work cost: one row per provider and model that
+ *  really did it, at that model's price. Backup rows say why OpenAI was skipped
+ *  (the dashboard's "running on the backup" notice reads that). */
+export async function logChatUsage(
+  operation: ChatOperation,
   stationId: string,
-  episodeId: number,
-  inputTokens: number,
-  outputTokens: number,
-  model: string = DEFAULT_CHAT_MODEL,
-  metadata?: Record<string, unknown>
+  episodeId: number | null,
+  usage: UsageTally,
+  metadata: Record<string, unknown> = {}
 ) {
-  const estimatedCost = chatModelCost(model, inputTokens, outputTokens)
-
-  await insertUsage({
-    station_id: stationId,
-    episode_id: episodeId,
-    service: 'openai',
-    model,
-    operation: 'summarize',
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    duration_seconds: null,
-    estimated_cost: estimatedCost,
-    metadata: metadata ?? {},
-  }, 'summarization')
-}
-
-export async function logComplianceUsage(
-  stationId: string,
-  episodeId: number,
-  inputTokens: number,
-  outputTokens: number,
-  model: string = DEFAULT_CHAT_MODEL,
-  metadata?: Record<string, unknown>
-) {
-  const estimatedCost = chatModelCost(model, inputTokens, outputTokens)
-
-  await insertUsage({
-    station_id: stationId,
-    episode_id: episodeId,
-    service: 'openai',
-    model,
-    operation: 'compliance',
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    duration_seconds: null,
-    estimated_cost: estimatedCost,
-    metadata: metadata ?? {},
-  }, 'compliance')
-}
-
-// Broadcast verification (scripts/verify-week.ts): one call per transcript
-// checked against its claimed show/schedule slot.
-export async function logVerificationUsage(
-  stationId: string,
-  episodeId: number,
-  inputTokens: number,
-  outputTokens: number,
-  metadata?: Record<string, unknown>
-) {
-  const estimatedCost =
-    inputTokens * OPENAI_INPUT_COST_PER_TOKEN +
-    outputTokens * OPENAI_OUTPUT_COST_PER_TOKEN
-
-  await insertUsage({
-    station_id: stationId,
-    episode_id: episodeId,
-    service: 'openai',
-    model: 'gpt-4o-mini',
-    operation: 'verify',
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    duration_seconds: null,
-    estimated_cost: estimatedCost,
-    metadata: metadata ?? {},
-  }, 'verification')
+  for (const u of usage.entries()) {
+    await insertUsage({
+      station_id: stationId,
+      episode_id: episodeId,
+      service: u.provider,
+      model: u.model,
+      operation,
+      input_tokens: u.inputTokens,
+      output_tokens: u.outputTokens,
+      duration_seconds: null,
+      estimated_cost: chatModelCost(u.model, u.inputTokens, u.outputTokens),
+      metadata: u.backup ? { ...metadata, backup_reason: u.backup.reason, backup_detail: u.backup.detail } : metadata,
+    }, operation)
+  }
 }
 
 // Corpus embedding for semantic search (Phase 2). episode_id may be null
@@ -148,51 +100,4 @@ export async function logEmbeddingUsage(
     estimated_cost: estimatedCost,
     metadata: metadata ?? {},
   }, 'embedding')
-}
-
-export async function logCurationUsage(
-  stationId: string,
-  inputTokens: number,
-  outputTokens: number,
-  model: string = DEFAULT_CHAT_MODEL,
-  metadata?: Record<string, unknown>
-) {
-  const estimatedCost = chatModelCost(model, inputTokens, outputTokens)
-
-  await insertUsage({
-    station_id: stationId,
-    episode_id: null,
-    service: 'openai',
-    model,
-    operation: 'curate',
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    duration_seconds: null,
-    estimated_cost: estimatedCost,
-    metadata: metadata ?? {},
-  }, 'curation')
-}
-
-// On-demand transcript translation (episode detail page). Its own operation so
-// the per-operation cost breakdown doesn't fold it into summarization.
-export async function logTranslationUsage(
-  stationId: string,
-  episodeId: number,
-  inputTokens: number,
-  outputTokens: number,
-  model: string = DEFAULT_CHAT_MODEL,
-  metadata?: Record<string, unknown>
-) {
-  await insertUsage({
-    station_id: stationId,
-    episode_id: episodeId,
-    service: 'openai',
-    model,
-    operation: 'translate',
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    duration_seconds: null,
-    estimated_cost: chatModelCost(model, inputTokens, outputTokens),
-    metadata: metadata ?? {},
-  }, 'translation')
 }

@@ -8,6 +8,7 @@ import { SkeletonCards, SkeletonBlock } from '@/app/components/skeleton'
 import { useToast } from '@/app/components/toast'
 import { episodeHref, roleAllows } from '@/lib/nav'
 import { describePause } from '@/lib/job-actions'
+import type { AiStatus } from '@/lib/ai-status'
 
 /* ─── types ─── */
 interface JobCounts { active: number; waiting: number; completed: number; failed: number }
@@ -55,6 +56,7 @@ interface DashData {
   pipelinePausedGlobal?: boolean
   pipelinePausedStation?: boolean
   transcriptionStall?: { pendingCount: number; stalledSince: string; hours: number } | null
+  aiStatus?: AiStatus | null
   transcriptionBatch?: { count: number; since: string } | null
 }
 
@@ -322,6 +324,7 @@ export default function DashboardOverview() {
   const pausedStation = data.pipelinePausedStation ?? (pipelinePaused && !pausedGlobal)
   const pause = describePause({ global: pausedGlobal, station: pausedStation })
   const stall = data.transcriptionStall ?? null
+  const ai = data.aiStatus ?? null
   const atGroq = data.transcriptionBatch ?? null
   const qtrCounts = counts.quarter
   const qtrTotal = Object.values(qtrCounts).reduce((a, b) => a + b, 0)
@@ -498,6 +501,23 @@ export default function DashboardOverview() {
 
       )}
 
+
+      {/* AI text work on the backup, or stopped: with a backup in place nothing else would show it (lib/ai-status.ts) */}
+      {ai && (
+        <div role={ai.state === 'stopped' ? 'alert' : 'status'} className="rounded-xl border px-5 py-3.5 bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-900/20 dark:border-amber-700/50 dark:text-amber-200">
+          <p className="text-sm font-semibold">
+            {ai.state === 'stopped'
+              ? `Summaries and compliance checks are waiting: ${ai.waitingCount} episode${ai.waitingCount === 1 ? '' : 's'} held until an AI service is available.`
+              : `QIR is running on its backup AI (Groq) because OpenAI ${ai.reasonText ?? 'is unavailable'}.`}
+          </p>
+          <p className="text-xs mt-1 text-amber-800 dark:text-amber-300">
+            {ai.state === 'stopped'
+              ? 'QIR tries again every 10 minutes, and no episode loses a retry.'
+              : `Nothing is waiting. QIR goes back to OpenAI by itself once it answers. Backup last used ${ai.lastBackupAt ? new Date(ai.lastBackupAt).toLocaleString() : 'recently'}.`}
+            {ai.detail && <span className="block mt-1 break-words">{ai.detail}</span>}
+          </p>
+        </div>
+      )}
 
       {/* ═══ 2. QUARTER SCOREBOARD ═══ */}
       <div className="card p-6">
@@ -803,7 +823,7 @@ export default function DashboardOverview() {
               {new Date().toLocaleString('en-US', { month: 'long' })} spend: {fmtCost(cost.month.total)}
             </span>
             <span className="text-xs text-warm-400 tabular-nums">
-              Transcription {fmtCost(cost.month.transcription)} / OpenAI {fmtCost(cost.month.openai)}
+              Transcription {fmtCost(cost.month.transcription)} / AI text {fmtCost(cost.month.openai)}
             </span>
             {cost.quarter.episodeCount > 0 && (
               <span className="text-xs text-warm-400 tabular-nums">

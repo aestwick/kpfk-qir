@@ -9,7 +9,10 @@ import { getStationContext, stationErrorResponse, StationContext } from '@/lib/a
 import { ACTIVE_REVIEW_STATUSES } from '@/lib/compliance-status'
 import { fetchAllRows } from '@/lib/fetch-all'
 import { TRANSCRIBED_STATUSES } from '@/lib/episode-feed'
-import { isTranscriptionService } from '@/lib/transcription/pricing'
+import { usageBucket } from '@/lib/transcription/pricing'
+import { detectAiStatus } from '@/lib/ai-status'
+import { AI_OUTAGE_PREFIX } from '@/lib/ai-errors'
+import { CHAT_OPERATIONS } from '@/lib/usage'
 
 export const dynamic = 'force-dynamic'
 
@@ -88,6 +91,33 @@ async function getTranscriptionStall(supabase: StationContext['supabase'], stati
     })
   } catch (err) {
     console.error('[dashboard] stall check failed:', err instanceof Error ? err.message : err)
+    return null
+  }
+}
+
+// Read from the database for the same reason as above (see lib/ai-status.ts).
+async function getAiStatus(supabase: StationContext['supabase'], stationId: string) {
+  try {
+    const [recent, waiting] = await Promise.all([
+      supabase
+        .from('usage_log')
+        .select('service, created_at, metadata')
+        .eq('station_id', stationId)
+        .in('operation', [...CHAT_OPERATIONS])
+        .order('created_at', { ascending: false })
+        .limit(1),
+      supabase
+        .from('episode_log')
+        .select('error_message', { count: 'exact' })
+        .eq('station_id', stationId)
+        .in('status', ['transcribed', 'summarized'])
+        .like('error_message', `${AI_OUTAGE_PREFIX}%`)
+        .order('updated_at', { ascending: false })
+        .limit(1),
+    ])
+    return detectAiStatus({ recent: recent.data ?? [], waitingCount: waiting.count ?? 0, waitingError: waiting.data?.[0]?.error_message })
+  } catch (err) {
+    console.error('[dashboard] AI status check failed:', err instanceof Error ? err.message : err)
     return null
   }
 }
@@ -194,7 +224,7 @@ async function buildDashboard(
     // 5. Usage/cost for this quarter (paged — a quarter is ~9k rows)
     pagedRows('quarter usage', (from, to) => supabase
       .from('usage_log')
-      .select('episode_id, service, estimated_cost')
+      .select('episode_id, service, operation, estimated_cost')
       .eq('station_id', stationId)
       .gte('created_at', qtr.start)
       .lte('created_at', qtr.end + 'T23:59:59')
@@ -273,7 +303,7 @@ async function buildDashboard(
     // 17. Current month usage
     pagedRows('month usage', (from, to) => supabase
       .from('usage_log')
-      .select('estimated_cost, service')
+      .select('estimated_cost, service, operation')
       .eq('station_id', stationId)
       .gte('created_at', new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString())
       .order('id')
@@ -348,8 +378,8 @@ async function buildDashboard(
   for (const row of usageThisQuarter.data ?? []) {
     const cost = Number(row.estimated_cost) || 0
     usage.total += cost
-    if (isTranscriptionService(row.service)) usage.transcription += cost
-    else if (row.service === 'openai') usage.openai += cost
+    if (usageBucket(row) === 'transcription') usage.transcription += cost
+    else if (usageBucket(row) === 'text') usage.openai += cost
     if (row.episode_id) usage.episodes.add(row.episode_id)
     usage.apiCalls++
   }
@@ -360,8 +390,8 @@ async function buildDashboard(
     const day = row.created_at.slice(0, 10)
     const entry = dailyMap.get(day) ?? { transcription: 0, openai: 0 }
     const cost = Number(row.estimated_cost) || 0
-    if (isTranscriptionService(row.service)) entry.transcription += cost
-    else if (row.service === 'openai') entry.openai += cost
+    if (usageBucket(row) === 'transcription') entry.transcription += cost
+    else if (usageBucket(row) === 'text') entry.openai += cost
     dailyMap.set(day, entry)
   }
   const dailyCostData = Array.from(dailyMap.entries())
@@ -481,8 +511,8 @@ async function buildDashboard(
   for (const row of monthlyUsage.data ?? []) {
     const cost = Number(row.estimated_cost) || 0
     monthTotal += cost
-    if (isTranscriptionService(row.service)) monthTranscription += cost
-    else if (row.service === 'openai') monthOpenai += cost
+    if (usageBucket(row) === 'transcription') monthTranscription += cost
+    else if (usageBucket(row) === 'text') monthOpenai += cost
   }
 
   // Quality flags: filter episodes that might have transcript issues
@@ -580,8 +610,9 @@ async function buildDashboard(
     // are reported so the Home page can say which one is on.
     ...(await (async () => {
       const [g, st] = await Promise.all([isPipelinePaused(), isStationPaused(stationId)])
-      const [transcriptionStall, inBatch] = await Promise.all([
+      const [transcriptionStall, aiStatus, inBatch] = await Promise.all([
         getTranscriptionStall(supabase, stationId, g || st),
+        getAiStatus(supabase, stationId),
         // Backlog episodes waiting on a Groq half-price batch (workers/transcribe-batch.ts).
         supabase
           .from('transcription_batches')
@@ -595,7 +626,7 @@ async function buildDashboard(
             return count ? { count, since: rows[0].submitted_at as string } : null
           }, () => null),
       ])
-      return { pipelinePaused: g || st, pipelinePausedGlobal: g, pipelinePausedStation: st, transcriptionStall, transcriptionBatch: inBatch }
+      return { pipelinePaused: g || st, pipelinePausedGlobal: g, pipelinePausedStation: st, transcriptionStall, aiStatus, transcriptionBatch: inBatch }
     })()),
   })
 }

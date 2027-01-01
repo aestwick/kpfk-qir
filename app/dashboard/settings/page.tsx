@@ -1461,7 +1461,7 @@ export default function SettingsPage() {
               <div>
                 <h3 className="font-semibold text-gray-900 dark:text-warm-100">Summarization Prompt</h3>
                 <p className="text-xs text-gray-500 dark:text-warm-400 mt-0.5">
-                  System prompt sent to OpenAI when summarizing each episode transcript. Controls headline, summary, host/guest extraction, and issue categorization.
+                  System prompt sent to the AI when summarizing each episode transcript. Controls headline, summary, host/guest extraction, and issue categorization.
                 </p>
               </div>
               <ModelSelect
@@ -1512,7 +1512,7 @@ export default function SettingsPage() {
               <div>
                 <h3 className="font-semibold text-gray-900 dark:text-warm-100">Curation Prompt</h3>
                 <p className="text-xs text-gray-500 dark:text-warm-400 mt-0.5">
-                  System prompt sent to OpenAI when selecting episodes for the QIR draft. Controls how entries are prioritized and filtered for the final report.
+                  System prompt sent to the AI when selecting episodes for the QIR draft. Controls how entries are prioritized and filtered for the final report.
                 </p>
               </div>
               <ModelSelect

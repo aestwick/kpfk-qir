@@ -2,7 +2,7 @@
 
 Automated FCC Quarterly Issues Report generator for KPFK 90.7FM (Pacifica Radio, Los Angeles).
 
-Ingests episodes from the KPFK archive, transcribes audio with Groq Whisper, summarizes with GPT-4o-mini, and generates formatted QIR documents ready for FCC filing.
+Ingests episodes from the KPFK archive, transcribes audio with Groq Whisper, summarizes with GPT-6 Luna (Groq as automatic backup), and generates formatted QIR documents ready for FCC filing.
 
 ## Stack
 
@@ -10,7 +10,7 @@ Ingests episodes from the KPFK archive, transcribes audio with Groq Whisper, sum
 - **Supabase** (Postgres + Auth) — database and authentication
 - **BullMQ + Redis** — background job queue
 - **Groq API** (whisper-large-v3) — audio transcription
-- **OpenAI API** (gpt-4o-mini) — AI summarization and curation
+- **OpenAI API** (gpt-6-luna) — AI summarization and curation
 - **Docker Compose** — production deployment
 
 ## Quick Start
@@ -48,7 +48,7 @@ npm run workers      # Background workers (separate terminal)
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anonymous/public key |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (server-side only) |
 | `GROQ_API_KEY` | Groq API key for Whisper transcription |
-| `OPENAI_API_KEY` | OpenAI API key for GPT-4o-mini |
+| `OPENAI_API_KEY` | OpenAI API key for the text work (GPT-6 Luna) |
 | `REDIS_URL` | Redis connection URL (default: `redis://qir-redis:6379`) |
 | `NEXT_PUBLIC_APP_URL` | Public URL of the application |
 
@@ -77,7 +77,7 @@ Ingest (RSS) → Transcribe (Groq) → Summarize (OpenAI) → Generate QIR
 
 - **Ingest**: Hourly cron (minute :02) fetches RSS feeds, dedupes episodes
 - **Transcribe**: Chunks audio with ffmpeg, transcribes via Groq Whisper, applies corrections
-- **Summarize**: Sends transcripts to GPT-4o-mini, parses structured JSON output
+- **Summarize**: Sends transcripts to GPT-6 Luna, parses structured JSON output
 - **Generate QIR**: Groups by issue category, AI-curates top entries per category
 
 ### Pages
